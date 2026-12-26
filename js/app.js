@@ -3,7 +3,7 @@
   'use strict';
   const { engine: E, request: Q, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -82,7 +82,13 @@
   // keep: 쓰던 문장을 되도록 그대로 두고 고친다(이미 읽은 글이 덜 바뀐다)
   function localDraft(p, avoid, keep) {
     const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid, keep: new Set((keep && p.draft && p.draft.keys) || []), profile: S.profile });
-    return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, keys: o.keys, by: 'app', at: Date.now() }, keys: o.keys };
+    return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, keys: o.keys, by: 'app', v: kb.VER, at: Date.now() }, keys: o.keys };
+  }
+  // 예전 문장으로 쓴 초안을 새 문장으로 바꾼다. 직접 고친 글, AI가 쓴 글, 이미 복사한 글은 그대로 둔다
+  function renewOld() {
+    const old = waiting().filter((p) => p.draft && p.draft.by === 'app' && !p.draft.edited && !p.approvedAt && (p.draft.v || 1) < kb.VER), avoid = new Set();
+    old.forEach((p) => { const mine = p.draft.myTitle, o = localDraft(p, avoid); remember(p, snap(p)); p.draft = o.draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine; o.keys.forEach((k) => avoid.add(k)); });
+    if (old.length) save(); return old.length;
   }
   async function writeDraft(p, { avoid, rewrite, quiet, keep, request, before } = {}) {
     if (p.draft) remember(p, before || snap(p));
@@ -253,7 +259,7 @@
     const lines = Q.splitExp(p.exp.text), has = (c) => lines.some((x) => Q.same(x, c)), ready = kb.chipsFor(E.classify(p), E.detectType(p), p.name).slice(0, 8);
     const own = lines.filter((x) => !kb.OVERALL.concat(ready).some((c) => Q.same(c, x)));
     const chip = (c, short) => h('button.chip', { type: 'button', 'data-c': c, 'aria-label': short === true ? c : null, 'aria-pressed': String(has(c)), onclick: () => toggleFeel(p, c) }, short === true ? c.replace('전체적으로 ', '').replace('만족스러웠', '만족했') : c);
-    return h('div.stack.feel', h('div', h('h3', '써 보니 어땠나요?'), h('p.sub', '맞는 말만 누르면 본문에 바로 들어가요. 누르지 않아도 복사할 수 있어요.')),
+    return h('div.stack.feel', h('div', h('h3', '써 보니 어땠나요?'), h('p.sub', '맞는 말만 누르면 본문에 바로 들어가요. "만족했어요"를 누르면 추천하는 말도 함께 넣어요.')),
       h('div.chips.three', kb.OVERALL.map((c) => chip(c, true))), h('div.chips', own.concat(ready).map((c) => chip(c))));
   }
   async function toggleFeel(p, c) {
@@ -274,6 +280,25 @@
     (gone || []).forEach((x) => { p.draft.body = E.takeOut(p.draft.body, ko.polite(x).text); });
     add.forEach((x) => { p.draft.body = E.putIn(p.draft.body, ko.polite(x).text, calm); });
     delete p.approvedAt; save();
+  }
+  /* 만족한 상품을 한 번에 고른다. 고른 상품에만 만족했다는 말이 들어간다 */
+  const unrated = () => waiting().filter((p) => p.draft && !p.approvedAt && !busy.has(p.id) && !Q.splitExp(p.exp.text).some((x) => kb.OVERALL.some((c) => Q.same(c, x))));
+  function happyPick() {
+    const on = new Set(), c = kb.OVERALL[0];
+    sheet((close) => [h('h2', '만족한 상품을 골라 주세요'), h('p.sub', '고른 상품에만 만족했다는 말과 추천하는 말을 넣어요. 아직 써 보지 않은 상품은 빼 주세요.'),
+      h('div', unrated().map((p) => h('label.pick', h('input', { type: 'checkbox', onchange: (e) => (e.target.checked ? on.add(p.id) : on.delete(p.id)) }), h('span.grow', p.name)))),
+      h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => {
+        if (!on.size) { toast('만족한 상품을 하나 이상 골라 주세요.'); return; }
+        const list = unrated().filter((p) => on.has(p.id)); close();
+        for (const p of list) {
+          const before = snap(p, true); p.exp.text = Q.splitExp(p.exp.text).concat(c).join('\n');
+          remember(p, before);
+          if (byHand(p)) { patchDraft(p, [c]); continue; }
+          // AI를 켜 두었어도 여러 건을 한꺼번에 바꿀 때는 요금이 들지 않게 앱 엔진으로 쓴다
+          const mine = p.draft.myTitle; p.draft = localDraft(p, null, true).draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine;
+        }
+        save(); render(); toast(list.length + '개 후기에 만족했다는 말을 넣었어요.', { label: '되돌리기', run: () => { list.forEach(undoDraft); render(); } });
+      } }, '고른 상품에 넣기'))]);
   }
   const asked = new Map(); // 아직 보내지 않은 요청 글
   function requestBox(p) {
@@ -312,6 +337,7 @@
         : none.length > 0 && h('button.btn.main.full', { type: 'button', onclick: runBulk }, '미작성 상품 전체 일괄 초안 생성(' + E.rangeText(E.modeOf(S.settings)) + ')'),
       h('div', { style: 'height:12px' }),
       tabs({ wait: '대기 ' + wait.length, done: '등록 완료 ' + by.done.length, skip: '건너뜀 ' + by.skip.length }, ui.tab, (k) => { ui.tab = k; ui.open = null; render(); }),
+      ui.tab === 'wait' && !bulk && unrated().length > 1 && h('button.btn.soft.full', { type: 'button', style: 'margin-bottom:12px', onclick: happyPick }, '만족한 상품 한 번에 고르기'),
       list.length ? h('div.list', list.map(queueItem)) : emptyQueue(),
       hasSample && h('div.row.between', { style: 'margin-top:8px' }, h('span.sub', '샘플은 연습용 가상 상품이에요.'), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '샘플 상품을 지울까요?', text: '직접 추가한 상품은 그대로 남아요.', yes: '샘플 지우기' })) { S.products = S.products.filter((p) => !p.sample); S.history = S.history.filter((x) => !x.sample); save(); render(); } } }, '샘플 지우기')),
     ];
@@ -686,7 +712,9 @@
   document.addEventListener('paste', (e) => { if (route().name !== 'add' || ui.add !== 'capture') return; const f = Array.from((e.clipboardData || {}).files || []); if (f.length) { e.preventDefault(); addCaps(f); } });
 
   if (!S.seeded) { S.seeded = true; if (!S.products.length) addSamples(); save(); }
+  const renewed = renewOld(), news = renewed ? '초안 ' + renewed + '건을 새 문장으로 바꿨어요.' : '';
   render();
-  if (route().name === 'queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(); // 열자마자 검토할 수 있게
+  if (route().name === 'queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(news); // 열자마자 검토할 수 있게
+  else if (news) toast(news);
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

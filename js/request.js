@@ -34,6 +34,7 @@
     ['specific', re('구체적으로', LOOSE)],
     ['calm', re('(?:담백하게|담담하게|차분하게|격식 ?있게|합니다체로|정중하게|진지하게)', LOOSE)],
     ['friendly', re('(?:친근하게|편하게|해요체로|부드럽게|다정하게|친구처럼)')],
+    ['bright', re('(?:밝게|산뜻하게|상큼하게|발랄하게|기분 ?좋게|긍정적(?:으로|이게))', LOOSE)],
     ['natural', re('(?:자연스럽게|사람처럼|사람이 쓴 것처럼)', LOOSE)],
     ['pro', re('(?:전문적으로|전문가처럼)', LOOSE)],
     ['again', re('(?:다시|새로|다르게|다른 ?(?:말|표현|느낌|식)로?(?:으로)?|처음부터(?: 다시)?)', '\\s*(?:써|쓰|작성해|만들어|적어|해)?\\s*' + PLEASE + '$')],
@@ -110,7 +111,7 @@
   }
 
   /* 요청을 상품에 반영한다. p의 경험과 설정은 복사해서 돌려주고 원래 값은 건드리지 않는다. */
-  const SAY = { shorter: '짧게 줄였어요', longer: '더 길게 썼어요', calm: '담백한 말투로 바꿨어요', friendly: '친근한 말투로 바꿨어요', noCheck: '체크포인트를 뺐어요', again: '새로 썼어요', title: '제목을 바꿨어요', one: '한 줄 리뷰로 바꿨어요', rating: '별점을 넣었어요' };
+  const SAY = { bright: '밝고 산뜻하게 다시 썼어요', shorter: '짧게 줄였어요', longer: '더 길게 썼어요', calm: '담백한 말투로 바꿨어요', friendly: '친근한 말투로 바꿨어요', noCheck: '체크포인트를 뺐어요', again: '새로 썼어요', title: '제목을 바꿨어요', one: '한 줄 리뷰로 바꿨어요', rating: '별점을 넣었어요' };
   const FIXED = ['natural', 'pro', 'specific', 'plain', 'pros', 'cons', 'cp'];
   function apply(p, text, base) {
     const q = parse(text), r = { exp: Object.assign({}, p.exp), settings: Object.assign({}, p.settings), mods: Object.assign({}, p.mods), added: [], said: [], failed: [], invent: q.invent, rewrite: false, reseed: false, title: false };
@@ -135,6 +136,7 @@
       if (o.id === 'noCheck') { r.settings.checkpoints = false; r.said.push(SAY.noCheck); return; }
       if (o.id === 'calm') { r.mods.tone = 'calm'; r.said.push(SAY.calm); return; }
       if (o.id === 'friendly') { r.mods.tone = 'friendly'; delete r.mods.pro; r.said.push(SAY.friendly); return; }
+      if (o.id === 'bright') { r.mods.tone = 'friendly'; delete r.mods.pro; delete r.mods.plain; r.reseed = true; r.said.push(SAY.bright); return; }
       if (o.id === 'again') { r.reseed = true; r.said.push(SAY.again); return; }
       if (o.id === 'longer') {
         const st = now(), cur = st.length === 'one' ? -1 : E.ORDER.indexOf(st.length === 'custom' ? 'normal' : st.length || 'detail');

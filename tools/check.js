@@ -9,6 +9,7 @@ const only = process.argv[2] || '', part = (n) => !only || only === String(n);
 let bad = 0, total = 0;
 const fail = (where, what) => { bad++; if (bad <= 40) console.log('  실패 [' + where + '] ' + what); };
 
+const FAKE = /(써 ?보니|먹어 ?보니|입어 ?보니|사용해 ?보니|발라 ?보니|만족스러웠|만족했|마음에 들었|좋았어요|맛있었|편했어요|추천하고 싶|잘했다는|예뻤어요|기억에 남았)/;
 function rules(where, p, exp, settings, o, opt) {
   total++;
   opt = opt || {};
@@ -20,6 +21,9 @@ function rules(where, p, exp, settings, o, opt) {
   const core = b.replace(kb.CLOSING, '');
   kb.BANNED.forEach((x) => { if (b.includes(x)) fail(where, '금지 표현 ' + x); });
   if (kb.HYPE.test(core)) fail(where, '과장 표현 ' + core.match(kb.HYPE)[0]);
+  if (kb.DRY.test(core)) fail(where, '후기에 어색한 안내 말: ' + core.match(new RegExp('.{0,15}' + kb.DRY.source + '.{0,10}'))[0]);
+  // 써 본 내용을 하나도 고르지 않았으면 써 본 것처럼 읽히는 말이 없어야 한다
+  if (!ko.sentences(exp.text).length && !exp.rating && FAKE.test(core)) fail(where, '고르지 않은 느낌이 들어감: ' + core.match(new RegExp('.{0,15}' + FAKE.source + '.{0,10}'))[0]);
   if (/[{}]|undefined|null|NaN|\|/.test(core)) fail(where, '치환 안 된 글자: ' + core.match(/.{0,15}([{}]|undefined|null|NaN|\|).{0,15}/)[0]);
   if (trial) {
     if (o.mode !== 'one' && !b.startsWith(kb.TRIAL_OPEN)) fail(where, '체험단 도입 문구');
@@ -105,6 +109,8 @@ const leftover = new Set();
 Object.values(kb.CATS).forEach((c) => c.crit.flatMap((x) => x.tips.concat(x.check || [])).concat(c.need, c.before, c.fit).forEach((t) => {
   const f = ko.formal(t); if (/요\.?$/.test(f)) leftover.add(t + ' → ' + f);
 }));
+const stiff = Object.values(kb.CATS).flatMap((c) => c.crit.flatMap((x) => x.tips.concat(x.check)).concat(c.need, c.before, c.fit)).concat(Object.values(kb.COMMON).flat(3).filter((t) => typeof t === 'string'), kb.COMMON.guides.concat(kb.COMMON.crit).flatMap((x) => x.tips.concat(x.check || [])));
+total++; { const x = stiff.filter((t) => kb.DRY.test(t) || /(확인|반품|문의|감안|단점)/.test(t)); if (x.length) fail('딱딱한 안내 문장', x.slice(0, 5).join(' / ')); }
 if (leftover.size) fail('합니다체', [...leftover].slice(0, 8).join('\n     '));
 const EX = { 맛있음: '맛있어요', '세척 불편': '세척이 불편해요', '잘 닦인다': '잘 닦여요', '냄새 안 남': '냄새 안 나요', '포장 꼼꼼함': '포장이 꼼꼼해요', '설치 쉬움': '설치가 쉬워요', '가격대비 최고': '가격대비 최고예요', '사이즈가 딱 맞았다': '사이즈가 딱 맞았어요' };
 Object.keys(EX).forEach((k) => { total++; const r = ko.polite(k).text; if (r !== EX[k]) fail('존댓말 변환', k + ' → ' + r); });
@@ -119,7 +125,7 @@ const ASK = {
   '아이가 잘 먹었다고 넣어 줘': [['아이가 잘 먹었어요'], []], '포장 꼼꼼했던 것도 추가해 줘': [['포장이 꼼꼼했어요'], []], '1,000자 이내로 써 주세요': [[], ['chars']], '글이 너무 길어요': [[], ['shorter']],
   '선이 너무 길어요': [['선이 너무 길어요'], []], '소음을 줄여 줘요': [['소음을 줄여 줘요'], []], '편하게 써요': [['편하게 써요'], []], '부드럽게 발렸어요': [['부드럽게 발렸어요'], []], '간단하게 설치했어요': [['간단하게 설치했어요'], []],
   '잘 닦였고 가격은 빼 줘': [['잘 닦였어요'], ['omit:price']], '짧게 하고 담백하게 써 줘': [[], ['calm', 'shorter']], '다시 써 줘': [[], ['again']], '제목 바꿔 줘': [[], ['title']], '별점은 4점으로 해 줘': [[], ['rating']],
-  '아이가 좋아했으니까 그것도 넣어 줘': [['아이가 좋아했어요'], []], '다음에도 살 거야': [['다음에도 살 거예요'], []], '재밌게 써 줘': [[], []], '경험은 알아서 지어 줘': [[], []], '경험을 적절하게 넣어 줘': [[], []],
+  '아이가 좋아했으니까 그것도 넣어 줘': [['아이가 좋아했어요'], []], '다음에도 살 거야': [['다음에도 살 거예요'], []], '재밌게 써 줘': [[], []], '긍정적으로 써 줘': [[], ['bright']], '산뜻하게 발렸어요': [['산뜻하게 발렸어요'], []], '경험은 알아서 지어 줘': [[], []], '경험을 적절하게 넣어 줘': [[], []],
 };
 Object.keys(ASK).forEach((t) => { const r = Q.parse(t); eq('요청 "' + t + '"', [r.exp, r.ops.map((o) => (o.id === 'omit' ? 'omit:' + o.key : o.id))], ASK[t]); });
 eq('지어 달라는 요청', ['경험은 알아서 지어 줘', '경험을 적절하게 넣어 줘', '느낌은 적당히 써 줘'].map((t) => Q.parse(t).invent), [true, true, true]);
@@ -138,7 +144,10 @@ Object.keys(NAMES).forEach((cat) => NAMES[cat].forEach((name, ni) => {
       const exp = { text: c }, b = E.generate({ product: p, exp, settings: st, profile: meAll, keep: new Set(a.keys) });
       rules([name, length, c].join(' / '), p, exp, st, b);
       if (!b.body.includes(c.replace(/\.$/, ''))) fail(name, '누른 경험이 빠짐: ' + c + ' ' + length);
-      if (c === kb.OVERALL[2] && /아쉬운 점은 따로 적을|억지로 단점/.test(b.body)) fail(name, '아쉬웠다고 했는데 단점이 없다고 씀');
+      const cheer = /(잘했다는 생각|추천하고 싶|기분 좋게 남기는)/.test(b.body);
+      if (cheer && c !== kb.OVERALL[0]) fail(name, '만족했다고 고르지 않았는데 추천함: ' + c);
+      if (!cheer && c === kb.OVERALL[0] && length !== 'mini') fail(name, '만족했다고 골랐는데 추천하는 말이 없음 ' + length);
+      if (c === kb.OVERALL[2] && /후보(로|에) 담아|후보에 올려/.test(b.body)) fail(name, '아쉬웠다고 했는데 권함');
       if (length === 'detail') { const A = E.splitSent(a.body), same = A.filter((x) => b.body.includes(x)).length / A.length; if (same < 0.6) fail(name, '한 번 눌렀는데 글이 많이 바뀜: ' + Math.round(same * 100) + '% 유지, ' + c); }
     });
   });
