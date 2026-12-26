@@ -1,0 +1,618 @@
+/* 리뷰메이트 화면과 저장 */
+(function () {
+  'use strict';
+  const { engine: E, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
+  const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
+  const VERSION = '1.0.0';
+  const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
+  const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const n2 = (n) => Number(n || 0).toLocaleString('en-US');
+  const day = (t) => { const d = new Date(t); return d.getFullYear() + '. ' + (d.getMonth() + 1) + '. ' + d.getDate() + '.'; };
+
+  /* ================= 저장 ================= */
+  const EMPTY_EXP = { text: '', reason: '', period: '', place: '', rating: 0, mode: 'buy', repurchase: '' };
+  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, wiz: '', seeded: false });
+  let S = load();
+  let aiCfg = loadAi();
+
+  function tidy(d) {
+    const o = Object.assign(DEFAULTS(), d && typeof d === 'object' ? d : {});
+    ['products', 'history', 'templates'].forEach((k) => { if (!Array.isArray(o[k])) o[k] = []; });
+    o.settings = Object.assign(DEFAULTS().settings, o.settings);
+    o.products = o.products.filter((p) => p && p.name).map((p) => Object.assign({ status: 'wait', addedAt: Date.now(), features: [] }, p, { id: String(p.id || uid()), exp: Object.assign({}, EMPTY_EXP, p.exp) }));
+    return o;
+  }
+  function load() { try { return tidy(JSON.parse(localStorage.getItem(KEY))); } catch (e) { return DEFAULTS(); } }
+  let saveWarned = false;
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(S)); saveWarned = false; }
+    catch (e) { if (!saveWarned) { saveWarned = true; toast('저장 공간이 부족해요. 보관함에서 오래된 기록을 지워 주세요.'); } }
+  }
+  function loadAi() { try { return Object.assign({ on: false, provider: 'openai', keys: {}, models: {} }, JSON.parse(localStorage.getItem(AI_KEY))); } catch (e) { return { on: false, provider: 'openai', keys: {}, models: {} }; } }
+  function saveAi() { try { localStorage.setItem(AI_KEY, JSON.stringify(aiCfg)); } catch (e) { toast('저장하지 못했어요.'); } }
+  const aiReady = () => { const p = aiCfg.provider, key = (aiCfg.keys[p] || '').trim(); return key ? { provider: p, key, model: (aiCfg.models[p] || '').trim() || AI.PROVIDERS[p].model } : null; };
+  const aiOn = () => (aiCfg.on ? aiReady() : null);
+
+  const find = (id) => S.products.find((p) => p.id === id);
+  const waiting = () => S.products.filter((p) => p.status === 'wait');
+  const settingsOf = (p) => Object.assign({}, S.settings, p.settings);
+
+  function sameProduct(a, b) {
+    const id = (u) => ((String(u || '').match(/products\/(\d+)/) || [])[1] || '');
+    if (id(a.url) && id(a.url) === id(b.url)) return !a.option || !b.option || a.option === b.option;
+    return a.name === b.name && (a.option || '') === (b.option || '');
+  }
+  function addProducts(list) {
+    let added = 0, merged = 0; const ids = [];
+    list.forEach((raw) => {
+      const p = I.normalize(raw), old = S.products.find((x) => !x.sample && sameProduct(x, p));
+      if (old) {
+        ['brand', 'type', 'option', 'color', 'volume', 'price', 'origin', 'usage', 'orderDate', 'url', 'path'].forEach((k) => { if (!old[k] && p[k]) old[k] = p[k]; });
+        if (p.features.length > (old.features || []).length) old.features = p.features;
+        merged++; ids.push(old.id); return;
+      }
+      const it = Object.assign(p, { id: uid(), status: 'wait', addedAt: Date.now(), exp: Object.assign({}, EMPTY_EXP, raw.exp), sample: !!raw.sample });
+      if (raw.category) it.category = raw.category;
+      S.products.push(it); added++; ids.push(it.id);
+    });
+    save(); if (added && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    return { added, merged, ids };
+  }
+  function addSamples() {
+    const list = RM.samples.filter((s) => !S.products.some((p) => p.sample && p.sampleName === s.name));
+    list.forEach((s) => { const p = I.normalize(s); S.products.push(Object.assign(p, { id: uid(), status: 'wait', addedAt: Date.now(), sample: true, sampleName: s.name, exp: Object.assign({}, EMPTY_EXP, s.exp) })); });
+    save(); return list.length;
+  }
+
+  /* ================= 초안 만들기 ================= */
+  const busy = new Set(); const undo = new Map();
+  function localDraft(p, avoid) {
+    const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid });
+    return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, by: 'app', at: Date.now() }, keys: o.keys };
+  }
+  async function writeDraft(p, { avoid, rewrite, quiet } = {}) {
+    if (p.draft) { const u = undo.get(p.id) || []; u.push(JSON.stringify({ draft: p.draft, mods: p.mods, seed: p.seed })); undo.set(p.id, u.slice(-10)); }
+    const local = localDraft(p, avoid), cfg = aiOn();
+    let failed = '';
+    if (cfg) {
+      busy.add(p.id); refresh(p.id);
+      try {
+        const st = settingsOf(p), m = p.mods || {}, eff = Object.assign({}, st, m.length ? { length: m.length } : null, m.tone ? { tone: m.tone } : null), mode = E.modeOf(eff);
+        const points = Math.min(6, (+st.points || mode.points) + (m.cp || 0));
+        const r = await AI.writeReview(cfg, { product: p, exp: p.exp, settings: eff, mode, points, rewrite, current: p.draft && p.draft.body });
+        const titles = r.titles.map((t, i) => (t && ko.len(t) <= 30 && !kb.HYPE.test(t) ? t : local.draft.titles[i]));
+        p.draft = { titles, pick: 0, body: r.body, mode: mode.id, min: mode.min, max: mode.max, by: 'ai', at: Date.now(), notes: r.ok ? [] : ['AI가 목표 분량을 맞추지 못했어요. 직접 고치거나 다시 써 주세요.'] };
+      } catch (e) { failed = e.message; p.draft = local.draft; }
+      busy.delete(p.id);
+    } else p.draft = local.draft;
+    delete p.approvedAt; save();
+    if (failed && !quiet) toast(failed + ' 이번에는 앱 엔진으로 썼어요.');
+    return { keys: local.keys, failed };
+  }
+  function undoDraft(p) { const u = undo.get(p.id) || [], o = u.pop(); if (!o) return false; const v = JSON.parse(o); p.draft = v.draft; p.mods = v.mods; p.seed = v.seed; save(); return true; }
+  const titleOf = (p) => (p.draft ? p.draft.titles[p.draft.pick] || '' : '');
+  const evalOf = (p) => E.evaluate({ product: p, exp: p.exp, settings: settingsOf(p), title: titleOf(p), body: p.draft.body, mode: p.draft.mode });
+  const oneLine = (d) => d.mode === 'one';
+  function lengthOk(d) { const n = ko.len(oneLine(d) ? d.body.split('\n')[0] : d.body); return n >= d.min && n <= d.max; }
+
+  let bulk = null;
+  async function runBulk() {
+    const targets = waiting().filter((p) => !p.draft); if (!targets.length || bulk) return;
+    const avoid = new Set(); let failed = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
+    for (const p of targets) {
+      if (bulk.stop) break;
+      const r = await writeDraft(p, { avoid, quiet: true }); r.keys.forEach((k) => avoid.add(k)); if (r.failed) failed++;
+      bulk.i++; const b = document.querySelector('#bulkbar i'), t = $('bulktext'); if (b) b.style.width = (bulk.i / bulk.n) * 100 + '%'; if (t) t.textContent = bulk.i + ' / ' + bulk.n + ' 작성 중';
+      await new Promise((ok) => setTimeout(ok, 40));
+    }
+    const made = targets.filter((p) => p.draft), good = made.filter((p) => lengthOk(p.draft) && p.draft.body.endsWith(kb.CLOSING) && p.draft.titles.every((t) => ko.len(t) <= 30)).length;
+    bulk = null; render();
+    toast('초안 ' + made.length + '건을 만들었어요.' + (good < made.length ? ' ' + (made.length - good) + '건은 분량을 확인해 주세요.' : '') + (failed ? ' AI 연결이 안 된 ' + failed + '건은 앱 엔진으로 썼어요.' : ''));
+  }
+
+  /* ================= 승인, 등록, 보관 ================= */
+  function toHistory(p, posted) {
+    const d = p.draft, rec = { id: uid(), pid: p.id, name: p.name, option: p.option || '', title: titleOf(p), body: d.body, count: ko.len(d.body), trial: p.exp.mode === 'trial', sample: !!p.sample, at: Date.now(), posted: !!posted };
+    const i = S.history.findIndex((x) => x.pid === p.id);
+    if (i >= 0) { rec.id = S.history[i].id; rec.posted = rec.posted || S.history[i].posted; S.history.splice(i, 1); }
+    S.history.unshift(rec); S.history = S.history.slice(0, 500); save();
+  }
+  function fixFixed(p) {
+    const d = p.draft, trial = p.exp.mode === 'trial', b = d.body;
+    const ok = b.trimEnd().endsWith(kb.CLOSING) && (trial ? b.includes(kb.TRIAL_CLOSE) : !b.includes(kb.TRIAL_OPEN) && !b.includes(kb.TRIAL_CLOSE));
+    if (ok) return false; const one = oneLine(d); d.body = E.enforce(b, p.exp); if (one) d.body = d.body.replace(kb.TRIAL_OPEN + ' ', ''); save(); return true;
+  }
+  let returning = null;
+  function approve(p) {
+    if (!p.draft || busy.has(p.id)) return;
+    const go = () => {
+      const fixed = fixFixed(p);
+      const ok = U.copyNow(p.draft.body);
+      const finish = (copied) => {
+        if (!copied) { showManualCopy(p.draft.body); return; }
+        p.approvedAt = Date.now(); toHistory(p); 
+        if (p.sample) { refresh(p.id); toast('본문을 복사했어요. 샘플은 연습용이라 쿠팡으로 이동하지 않아요.'); return; }
+        const w = window.open(REVIEW_URL, '_blank'); if (w) { try { w.opener = null; } catch (e) { /* 다른 사이트라 바꿀 수 없음 */ } }
+        returning = p.id; refresh(p.id);
+        if (!w) afterApprove(p, true); else toast(fixed ? '빠진 고정 문구를 채워 복사했어요.' : '본문을 복사했어요. 쿠팡에서 붙여 넣어 주세요.');
+      };
+      if (ok) finish(true); else U.copy(p.draft.body).then(finish);
+    };
+    if (E.hasExp(p.exp)) { go(); return; }
+    sheet((close) => [
+      h('h2', '직접 써 본 내용이 아직 없어요'),
+      h('p', '상품 정보로만 쓴 초안이에요. 써 본 느낌을 한 줄만 더해도 훨씬 도움이 되는 후기가 돼요.'),
+      h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => close(() => { ui.open = p.id; if (route().name === 'queue') { refresh(p.id); const t = document.querySelector('[data-id="' + p.id + '"] .voice textarea'); if (t) t.focus(); } else nav('write/2'); }) }, '한 줄 경험 적기'),
+        h('button.btn.full', { type: 'button', onclick: () => { go(); if (U.sheetOpen()) close(); } }, '이대로 복사')),
+    ]);
+  }
+  function showManualCopy(text) {
+    sheet((close) => [h('h2', '직접 복사해 주세요'), h('p.sub', '브라우저가 자동 복사를 막았어요. 아래 글을 길게 눌러 모두 선택한 뒤 복사해 주세요.'), h('textarea', { readOnly: true, rows: 10, onfocus: (e) => e.target.select() }, text), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]);
+  }
+  function afterApprove(p, blocked) {
+    returning = null;
+    sheet((close) => [
+      h('h2', blocked ? '본문을 복사했어요' : '쿠팡에 등록했나요?'), h('p.sub', p.name),
+      blocked && h('p', '새 창이 막혀서 쿠팡으로 이동하지 못했어요. 아래 버튼으로 열어 주세요.'),
+      h('div.acts',
+        blocked ? h('a.btn.main.full', { href: REVIEW_URL, target: '_blank', rel: 'noopener noreferrer', onclick: () => { returning = p.id; close(); } }, '쿠팡 리뷰 작성 화면 열기') : h('button.btn.main.full', { type: 'button', onclick: () => close(() => markDone(p)) }, '등록 완료 표시'),
+        h('div.two', copyBtn('제목만 복사', () => titleOf(p), '제목을 복사했어요.'), copyBtn('본문 다시 복사', () => p.draft.body, '본문을 복사했어요.')),
+        h('button.btn.full', { type: 'button', onclick: () => close() }, '나중에 하기')),
+    ]);
+  }
+  function setStatus(p, st, msg) {
+    const before = { status: p.status, doneAt: p.doneAt }; p.status = st; if (st === 'done') p.doneAt = Date.now(); if (ui.open === p.id) ui.open = null; save(); render();
+    toast(msg, { label: '되돌리기', run: () => { Object.assign(p, before); save(); render(); } });
+  }
+  function markDone(p) { if (p.draft) toHistory(p, true); setStatus(p, 'done', '등록 완료로 옮겼어요.'); }
+  function copyBtn(label, get, msg, cls) { return h('button.btn' + (cls || '.small'), { type: 'button', onclick: async () => { const t = get(); (await U.copy(t)) ? toast(msg) : showManualCopy(t); } }, label); }
+
+  /* ================= 이동 ================= */
+  const ui = { open: null, tab: 'wait', add: 'coupang', lib: 'history', q: '', full: new Set(), edit: new Set(), incoming: [], caps: null, back: '' };
+  const PAGES = { queue: '승인 대기', add: '상품 추가', write: '리뷰 작성', library: '보관함', settings: '설정' };
+  function route() { const [name, sub] = location.hash.slice(1).split('/'); return { name: PAGES[name] ? name : 'queue', sub: sub || '' }; }
+  function nav(to) { if (location.hash === '#' + to) render(); else location.hash = to; }
+  let lastRoute = '';
+  function render() {
+    const r = route(), key = r.name + '/' + r.sub, y = scrollY, v = $('view');
+    v.replaceChildren(...[SCREENS[r.name](r.sub)].flat().filter(Boolean)); drawNav(r.name);
+    document.title = PAGES[r.name] + ' - 리뷰메이트';
+    if (key !== lastRoute) { window.scrollTo(0, 0); if (lastRoute) v.focus({ preventScroll: true }); } else window.scrollTo(0, y);
+    lastRoute = key;
+    if (r.name === 'add') hello();
+  }
+  function drawNav(name) {
+    const n = waiting().length;
+    $('nav').replaceChildren(h('div.brand', '리뷰메이트'), ...Object.keys(PAGES).map((k) => h('a', { href: '#' + k, 'aria-current': k === name ? 'page' : null }, icon(k), PAGES[k], k === 'queue' && n ? h('span.count', { 'aria-label': n + '건' }, String(n)) : '')));
+  }
+  function refresh(id) {
+    const old = document.querySelector('.item[data-id="' + id + '"]'), p = find(id);
+    if (old && p && route().name === 'queue') { old.replaceWith(queueItem(p)); drawNav('queue'); } else render();
+  }
+  const head = (title, right) => h('header.head', h('h1', title), right || '');
+  const tabs = (list, cur, pick) => h('div.tabs', { role: 'tablist' }, Object.entries(list).map(([k, t]) => h('button', { type: 'button', role: 'tab', 'aria-selected': String(k === cur), onclick: () => pick(k) }, t)));
+  const seg = (list, cur, pick, label) => { const box = h('div.seg', { role: 'group', 'aria-label': label }); Object.entries(list).forEach(([k, t]) => box.append(h('button', { type: 'button', 'aria-pressed': String(k === cur), onclick: (e) => { box.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === e.currentTarget))); pick(k); } }, t))); return box; };
+
+  /* ================= 초안 편집(대기함과 4단계에서 함께 씀) ================= */
+  function draftEditor(p, onChange) {
+    const d = p.draft, name = 't' + uid(), meta = h('div.meta.row.between'); let timer;
+    const drawMeta = () => {
+      const n = ko.len(d.body), ok = lengthOk(d), ev = evalOf(p);
+      meta.replaceChildren(h('div', h('div.num', '공백 포함 ', h('span' + (ok ? '' : '.bad'), n2(n) + '자')), h('div.sub.num', oneLine(d) ? '첫 줄 ' + ko.len(d.body.split('\n')[0]) + ' / 30자' : '목표 ' + n2(d.min) + '~' + n2(d.max) + '자')),
+        h('button.link.strong', { type: 'button', onclick: () => scoreSheet(p) }, '자체 점검 ' + ev.score + '점'));
+      if (onChange) onChange(ev);
+    };
+    const titles = h('div', { role: 'radiogroup', 'aria-label': '추천 제목' }, d.titles.map((t, i) => h('label.pick', h('input', { type: 'radio', name, checked: d.pick === i, onchange: () => { d.pick = i; save(); drawMeta(); } }), h('span.grow', t))));
+    const editing = ui.edit.has(p.id), bodyBox = h('div.stack');
+    if (editing) {
+      bodyBox.append(U.grow(h('textarea.edit', { 'aria-label': '리뷰 본문', spellcheck: 'false', value: d.body, oninput: (e) => { d.body = e.target.value; d.edited = true; delete p.approvedAt; clearTimeout(timer); timer = setTimeout(() => { save(); drawMeta(); }, 150); }, onblur: () => { save(); drawMeta(); } })));
+    } else {
+      const box = h('div.draft' + (ui.full.has(p.id) || d.body.length < 420 ? '' : '.clip'), d.body);
+      bodyBox.append(box);
+    }
+    drawMeta();
+    return h('div.stack', 
+      h('div', h('div.row.between', h('h3', '제목'), h('div.row', h('button.link', { type: 'button', onclick: () => editTitle(p) }, '고치기'), h('button.link', { type: 'button', onclick: async () => { (await U.copy(titleOf(p))) ? toast('제목을 복사했어요.') : showManualCopy(titleOf(p)); } }, '제목만 복사'))), titles),
+      h('div.row.between', h('h3', '본문'), h('div.row',
+        !editing && d.body.length >= 420 && h('button.link', { type: 'button', onclick: () => { ui.full.has(p.id) ? ui.full.delete(p.id) : ui.full.add(p.id); refresh(p.id); } }, ui.full.has(p.id) ? '접기' : '전체 보기'),
+        h('button.link' + (editing ? '.strong' : ''), { type: 'button', onclick: () => { editing ? ui.edit.delete(p.id) : ui.edit.add(p.id); refresh(p.id); } }, editing ? '수정 끝내기' : '직접 수정'))),
+      bodyBox, meta,
+      (d.notes || []).filter((x) => !/직접 써 본/.test(x)).map((x) => h('p.sub', x)));
+  }
+  function editTitle(p) {
+    const d = p.draft, cnt = h('span.sub.num'), inp = h('input', { type: 'text', autofocus: true, value: titleOf(p), 'aria-label': '제목', oninput: () => draw() });
+    const ok = h('button.btn.main.full', { type: 'button', onclick: () => { d.titles[d.pick] = E.clean(inp.value); save(); closeSheet(() => refresh(p.id)); } }, '저장');
+    const draw = () => { const n = ko.len(inp.value.trim()); cnt.textContent = n + ' / 30자'; ok.disabled = !n || n > 30; }; draw();
+    sheet(() => [h('h2', '제목 고치기'), inp, cnt, h('div.acts', ok)]);
+  }
+  const checklist = (ev) => h('div', ev.items.map((x) => h('div.check' + (x.ok ? '' : '.no'), h('span.mark', x.ok ? '통과' : '확인'), h('div.grow', h('div', x.label), !x.ok && h('p.sub', x.note)), h('span.sub.num', (x.got % 1 ? x.got.toFixed(1) : x.got) + '/' + x.max))));
+  const SCORE_NOTE = '쿠팡 공식 점수가 아닌 앱 자체 점검 점수';
+  function scoreSheet(p) { const ev = evalOf(p); sheet((close) => [h('div', h('div.score.num', ev.score + '점'), h('p.sub', SCORE_NOTE)), checklist(ev), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]); }
+  const PHOTO = ['제품 전체', '실제 사용 모습', '크기 비교', '핵심 장점', '단점·주의사항'];
+  const photoList = (p) => h('dl.kv', PHOTO.map((t, i) => [h('dt', t), h('dd', kb.CATS[E.classify(p)].photos[i])]));
+
+  function expField(p, rows, after) {
+    const ta = h('textarea', { rows, 'aria-label': '직접 써 본 경험', placeholder: '예: 향이 은은하고 한 장으로도 잘 닦였어요', value: p.exp.text, oninput: (e) => { p.exp.text = e.target.value; save(); if (after) after(); } });
+    U.grow(ta);
+    const chips = h('div.chips', kb.chipsFor(E.classify(p), E.detectType(p), p.name).slice(0, 8).map((c) => h('button.chip', { type: 'button', onclick: () => { if (ta.value.includes(c)) return; ta.value = [ta.value.trim(), c].filter(Boolean).join('\n'); ta.dispatchEvent(new Event('input', { bubbles: true })); } }, c)));
+    return h('div.stack', U.voice(ta, '사용 경험'), chips);
+  }
+
+  /* ================= 승인 대기함 ================= */
+  function screenQueue() {
+    const wait = waiting(), none = wait.filter((p) => !p.draft), by = { wait, done: S.products.filter((p) => p.status === 'done'), skip: S.products.filter((p) => p.status === 'skip') };
+    const list = by[ui.tab].slice().sort((a, b) => (a.sample ? 1 : 0) - (b.sample ? 1 : 0) || (ui.tab === 'done' ? (b.doneAt || 0) - (a.doneAt || 0) : 0));
+    const hasSample = S.products.some((p) => p.sample);
+    return [
+      head('승인 대기함', h('span.badge.num', '승인 대기 ' + wait.length + '건')),
+      bulk ? h('div.card.stack', h('div.row.between', h('span', { id: 'bulktext' }, bulk.i + ' / ' + bulk.n + ' 작성 중'), h('button.link', { type: 'button', onclick: () => { bulk.stop = true; } }, '멈추기')), h('div.bar', { id: 'bulkbar' }, h('i', { style: 'width:' + (bulk.i / bulk.n) * 100 + '%' })))
+        : none.length > 0 && h('button.btn.main.full', { type: 'button', onclick: runBulk }, '미작성 상품 전체 일괄 초안 생성(' + E.rangeText(E.modeOf(S.settings)) + ')'),
+      h('div', { style: 'height:12px' }),
+      tabs({ wait: '대기 ' + wait.length, done: '등록 완료 ' + by.done.length, skip: '건너뜀 ' + by.skip.length }, ui.tab, (k) => { ui.tab = k; ui.open = null; render(); }),
+      list.length ? h('div.list', list.map(queueItem)) : emptyQueue(),
+      hasSample && h('div.row.between', { style: 'margin-top:8px' }, h('span.sub', '샘플은 연습용 가상 상품이에요.'), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '샘플 상품을 지울까요?', text: '직접 추가한 상품은 그대로 남아요.', yes: '샘플 지우기' })) { S.products = S.products.filter((p) => !p.sample); S.history = S.history.filter((x) => !x.sample); save(); render(); } } }, '샘플 지우기')),
+    ];
+  }
+  function emptyQueue() {
+    if (ui.tab !== 'wait') return h('div.card.empty', h('p.sub', ui.tab === 'done' ? '등록을 마친 상품이 여기에 모여요.' : '건너뛴 상품이 없어요.'));
+    return h('div.card.empty', h('h2', S.products.length ? '대기 중인 상품이 없어요' : '아직 상품이 없어요'), h('div.row.wrap', { style: 'justify-content:center' }, h('a.btn.main', { href: '#add' }, '상품 추가'), !S.products.some((p) => p.sample) && h('button.btn', { type: 'button', onclick: () => { toast('샘플 ' + addSamples() + '건을 넣었어요.'); render(); } }, '샘플 6건으로 해 보기')));
+  }
+  function stateText(p) {
+    if (busy.has(p.id)) return h('span.state', '작성 중');
+    if (p.status === 'done') return h('span.state.none', '등록 완료 ' + (p.doneAt ? day(p.doneAt) : ''));
+    if (p.status === 'skip') return h('span.state.none', '건너뜀');
+    if (!p.draft) return h('span.state.none', '초안 없음');
+    if (p.approvedAt) return h('span.state', '복사함, 등록 확인 전');
+    return h('span.state' + (E.hasExp(p.exp) ? '' : '.warn'), (E.hasExp(p.exp) ? '초안 완성' : '경험 한 줄 필요') + ', ' + n2(ko.len(p.draft.body)) + '자');
+  }
+  function queueItem(p) {
+    const open = ui.open === p.id, sub = [p.sample && '샘플', p.option && !p.name.includes(p.option) && p.option, p.orderDate && p.orderDate.replace(/-/g, '. ') + '.'].filter(Boolean).join(' · ');
+    const it = h('section.item' + (open ? '.open' : ''), { 'data-id': p.id },
+      h('button.item-head', { type: 'button', 'aria-expanded': String(open), onclick: () => {
+        const prev = ui.open; ui.open = open ? null : p.id; ui.edit.delete(p.id);
+        if (prev && prev !== p.id && find(prev)) refresh(prev); refresh(p.id);
+        const el = document.querySelector('.item[data-id="' + p.id + '"]'); if (el) { el.querySelector('.item-head').focus({ preventScroll: true }); if (!open && el.getBoundingClientRect().top < 0) el.scrollIntoView(); }
+      } }, h('div.grow', h('div.name', p.name), sub && h('div.sub', sub), h('div', { style: 'font-size:14px' }, stateText(p))), icon('chev', 'chev')));
+    if (open) it.append(h('div.item-body', queueBody(p)));
+    return it;
+  }
+  function queueBody(p) {
+    if (p.status !== 'wait') {
+      return h('div.stack', p.draft && h('div.draft.clip', p.draft.body), h('div.row.wrap',
+        p.draft && copyBtn('본문 복사', () => p.draft.body, '본문을 복사했어요.'),
+        h('button.btn.small', { type: 'button', onclick: () => { p.status = 'wait'; delete p.approvedAt; save(); render(); toast('대기함으로 옮겼어요.'); } }, '대기함으로 되돌리기'),
+        h('button.btn.small.warn', { type: 'button', onclick: () => removeProduct(p) }, '삭제')));
+    }
+    if (busy.has(p.id)) return h('p.sub', 'AI가 초안을 쓰고 있어요. 보통 1분 안에 끝나요.');
+    const expBox = h('div.stack', h('h3', '한 줄 경험'), expField(p, 1),
+      h('button.btn.soft.full', { type: 'button', onclick: async () => {
+        if (!E.hasExp(p.exp)) { toast('써 본 느낌을 한 줄 적어 주세요.'); return; }
+        const had = !!p.draft; await writeDraft(p); ui.edit.delete(p.id); refresh(p.id); if (!busy.size) toast(had ? '경험을 넣어 다시 썼어요.' : '초안을 만들었어요.', had ? { label: '되돌리기', run: () => { undoDraft(p); refresh(p.id); } } : null);
+      } }, p.draft ? '한 줄 경험 추가 후 재생성' : '이 경험으로 초안 만들기'));
+    const more = h('div.row.wrap', { style: 'gap:4px 16px' },
+      h('button.link', { type: 'button', onclick: () => { S.wiz = p.id; save(); nav(p.draft ? 'write/4' : 'write/2'); } }, '단계별로 자세히 쓰기'),
+      h('button.link', { type: 'button', onclick: () => editProduct(p) }, '상품 정보 수정'),
+      h('button.link', { type: 'button', onclick: () => sheet((close) => [h('h2', '이런 사진을 함께 올려 보세요'), photoList(p), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]) }, '사진 추천'));
+    const skip = h('button.btn', { type: 'button', onclick: () => setStatus(p, 'skip', '건너뛴 상품으로 옮겼어요.') }, '건너뛰기');
+    if (!p.draft) return h('div.gap', expBox, h('div.acts', h('div.two', h('button.btn', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '바로 초안 만들기'), skip)), more);
+    return h('div.cols.wide2', draftEditor(p), h('div.gap', expBox, h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
+  }
+  const approveBtn = (p) => h('button.btn.main.full', { type: 'button', onclick: () => approve(p) }, '승인 & 복사 (쿠팡 등록 이동)');
+  async function removeProduct(p) {
+    if (!(await confirmSheet({ title: '이 상품을 삭제할까요?', text: p.name, yes: '삭제', danger: true }))) return;
+    const i = S.products.indexOf(p); S.products.splice(i, 1); if (S.wiz === p.id) S.wiz = ''; save(); render();
+    toast('삭제했어요.', { label: '되돌리기', run: () => { S.products.splice(i, 0, p); save(); render(); } });
+  }
+
+  /* ================= 상품 정보 입력란 ================= */
+  function productForm(o, short) {
+    const f = {}, fld = (k, label, el, wide) => { f[k] = el; return h('label.f' + (wide ? '.wide' : ''), h('span', label), el); };
+    const t = (k, ph) => h('input', { type: 'text', value: o[k] || '', placeholder: ph || '' });
+    const cat = h('select', { value: o.category || '' }, h('option', { value: '' }, '자동으로 고르기'), Object.entries(kb.CATS).map(([k, c]) => h('option', { value: k }, c.name)));
+    const el = h('div.grid2',
+      fld('name', '상품명', h('textarea', { rows: 2, value: o.name || '' }), true), fld('brand', '브랜드', t('brand')), fld('type', '제품 종류', t('type', '예: 물티슈')),
+      fld('option', '선택 옵션', t('option')), fld('color', '색상·사이즈', t('color')), fld('volume', '용량·수량', t('volume')),
+      fld('price', '구매 당시 가격(원)', h('input', { type: 'text', inputmode: 'numeric', value: o.price ? n2(o.price) : '', oninput: (e) => { const v = e.target.value.replace(/[^\d]/g, '').slice(0, 9); e.target.value = v ? n2(v) : ''; } })),
+      fld('features', '주요 기능·특징(한 줄에 하나)', h('textarea', { rows: 3, value: (o.features || []).join('\n') }), true),
+      fld('origin', '원산지', t('origin')), fld('usage', '사용법·주의사항', t('usage')),
+      !short && fld('orderDate', '주문일', h('input', { type: 'date', value: o.orderDate || '' })), !short && fld('category', '카테고리', cat), !short && fld('url', '상품 주소', h('input', { type: 'url', value: o.url || '', placeholder: 'https://www.coupang.com/…' }), true));
+    return { el, read: () => { const v = {}; Object.keys(f).forEach((k) => { v[k] = f[k].value; }); v.features = v.features.split('\n'); const p = I.normalize(Object.assign({}, short ? { orderDate: o.orderDate, url: o.url } : null, v)); p.category = v.category || undefined; return p; }, focus: () => f.name.focus() };
+  }
+  function editProduct(p) {
+    const f = productForm(p);
+    sheet((close) => [h('h2', '상품 정보 수정'), f.el, h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => {
+      const v = f.read(); if (!v.name) { toast('상품명을 적어 주세요.'); return; }
+      const path = p.path; Object.assign(p, v, { path }); save();
+      close(async () => { if (p.draft && p.status === 'wait') toast('저장했어요. 초안에는 다시 쓸 때 반영돼요.', { label: '다시 쓰기', run: async () => { await writeDraft(p); refresh(p.id); } }); else toast('저장했어요.'); render(); });
+    } }, '저장'), h('button.btn.full.warn', { type: 'button', onclick: () => close(() => removeProduct(p)) }, '이 상품 삭제'))]);
+  }
+
+  /* ================= 상품 추가 ================= */
+  function afterAdd(r) {
+    ui.incoming = []; ui.caps = null;
+    const msg = [r.added && r.added + '개를 추가했어요.', r.merged && r.merged + '개는 이미 있어서 정보만 채웠어요.'].filter(Boolean).join(' ');
+    if (ui.back === 'write' && r.ids.length) { ui.back = ''; S.wiz = r.ids[0]; save(); nav('write/2'); } else { ui.tab = 'wait'; ui.open = r.ids.length === 1 ? r.ids[0] : null; nav('queue'); }
+    toast(msg);
+  }
+  const ADD = { coupang: '쿠팡에서 가져오기', capture: '캡처 이미지', paste: '붙여넣기·파일', manual: '직접 입력', sample: '샘플' };
+  function screenAdd() {
+    return [head('상품 추가'), tabs(ADD, ui.add, (k) => { ui.add = k; render(); }), ui.incoming.length ? incomingList() : ADDERS[ui.add]()];
+  }
+  function incomingList() {
+    const on = new Set(ui.incoming.map((_, i) => i)), btn = h('button.btn.main.full', { type: 'button', onclick: () => afterAdd(addProducts(ui.incoming.filter((_, i) => on.has(i)))) });
+    const draw = () => { btn.textContent = on.size + '개 추가하기'; btn.disabled = !on.size; }; draw();
+    return h('div.stack', h('h2', '상품 ' + ui.incoming.length + '개를 찾았어요'),
+      h('div.list', ui.incoming.map((p, i) => h('label.pick.big', h('input', { type: 'checkbox', checked: true, onchange: (e) => { e.target.checked ? on.add(i) : on.delete(i); draw(); } }),
+        h('span.grow', h('div', p.name), h('div.sub', [p.option, E.priceText(p) && '구매 당시 가격 ' + E.priceText(p), p.orderDate, p.features.length && '특징 ' + p.features.length + '개'].filter(Boolean).join(' · ')))))),
+      btn, h('button.btn.full', { type: 'button', onclick: () => { ui.incoming = []; render(); } }, '취소'));
+  }
+  function receive(items) { ui.incoming = items.slice(0, 200).map((x) => I.normalize(x || {})).filter((p) => p.name.length > 1); nav('add'); return ui.incoming.length; }
+
+  const appUrl = () => location.href.split('#')[0];
+  const ADDERS = {
+    coupang() {
+      const url = appUrl(), org = location.origin;
+      const phone = h('div.card.stack', h('h2', '휴대폰에서 가져오기'), h('p', '쿠팡 주문목록이나 상품 화면을 캡처해서 올리는 방법이 가장 쉬워요. 브라우저로 연 쿠팡 화면이라면 글자를 모두 선택해 복사한 뒤 붙여 넣어도 돼요.'),
+        h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'capture'; render(); } }, '캡처 올리기'), h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'paste'; render(); } }, '붙여넣기')));
+      const touch = matchMedia('(max-width: 999px)').matches;
+      return h('div.stack', touch && phone,
+        h('div.card.stack', h('h2', 'PC에서 한 번에 가져오기'),
+          h('p', '아래 버튼을 브라우저의 북마크바로 끌어다 놓으세요. 처음 한 번만 하면 돼요.'),
+          h('a.btn.soft', { href: X.bookmarklet(url, org), draggable: 'true', onclick: (e) => { e.preventDefault(); toast('누르지 말고 북마크바로 끌어다 놓으세요.'); } }, '리뷰메이트로 가져오기'),
+          h('ol.how', h('li', '쿠팡에 로그인하고 주문목록이나 리뷰 작성 목록을 엽니다.'), h('li', '북마크바의 "리뷰메이트로 가져오기"를 누릅니다.'), h('li', '여러 페이지를 넘기며 눌러도 상품이 계속 모입니다. 다 모이면 "리뷰메이트로 보내기"를 누릅니다.')),
+          h('div.row.wrap', h('a.btn.small', { href: ORDER_URL, target: '_blank', rel: 'noopener noreferrer' }, '주문목록 열기'), h('a.btn.small', { href: REVIEW_URL, target: '_blank', rel: 'noopener noreferrer' }, '리뷰 작성 목록 열기'))),
+        h('div.card.stack', h('h2', '상세정보 포함 추출'), h('p', '특징, 용량, 원산지까지 넣으려면 상품 페이지를 열고 같은 북마크를 누르세요. 모아 둔 상품에 상세정보가 더해져요. 쿠팡이 한꺼번에 읽는 것을 막는 경우가 많아 이 방법이 가장 확실해요.')),
+        !touch && phone,
+        h('div.card.stack', h('h2', '북마크를 쓸 수 없을 때'), h('p', '쿠팡 화면에서 F12를 누르고 Console 칸에 스크립트를 붙여 넣으면 똑같이 동작해요. 이 앱에서 복사한 스크립트만 붙여 넣으세요.'),
+          h('div.row.wrap', copyBtn('콘솔 스크립트 복사', () => X.script(url, org), '스크립트를 복사했어요.'), copyBtn('북마크 주소 복사', () => X.bookmarklet(url, org), '북마크 주소를 복사했어요.'))));
+    },
+    capture() {
+      if (!ui.caps) ui.caps = { files: [], one: true, forms: null, busy: false, urls: [] };
+      const c = ui.caps, inp = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: (e) => { addCaps(Array.from(e.target.files)); } });
+      const prog = h('i'), pt = h('span', '글자를 읽는 중이에요');
+      if (c.forms) return capForms(c);
+      return h('div.stack', h('div.card.stack', inp,
+        h('p', '상품 화면이나 주문 화면을 여러 장 올리면 상품명, 옵션, 가격, 특징을 읽어 채워요.'),
+        c.files.length > 0 && h('div.thumbs', c.urls.map((u, i) => h('img', { src: u, alt: '캡처 ' + (i + 1) }))),
+        h('button.btn' + (c.files.length ? '' : '.main') + '.full', { type: 'button', disabled: c.busy, onclick: () => inp.click() }, c.files.length ? '캡처 더 올리기' : '캡처 이미지 고르기'),
+        c.files.length > 1 && seg({ one: '같은 상품 캡처', each: '상품마다 한 장씩' }, c.one ? 'one' : 'each', (k) => { c.one = k === 'one'; }, '캡처 묶는 방법'),
+        c.files.length > 0 && (c.busy ? h('div.stack', { id: 'capbusy' }, pt, h('div.bar', prog)) : h('button.btn.main.full', { type: 'button', onclick: () => readCaps(c) }, c.files.length + '장에서 정보 읽기')),
+        c.files.length > 0 && !c.busy && h('button.link', { type: 'button', onclick: () => { clearCaps(); render(); } }, '모두 빼기')),
+        h('p.sub', aiReady() ? '설정에 넣은 ' + AI.PROVIDERS[aiCfg.provider].name + ' 키로 읽어요. 캡처가 ' + AI.PROVIDERS[aiCfg.provider].name + '에 전송되니 주소나 전화번호는 가려 주세요.' : '사진은 이 기기 안에서만 읽어요. 작은 글자는 틀릴 수 있으니 읽은 뒤에 확인해 주세요.'));
+    },
+    paste() {
+      const ta = h('textarea', { rows: 9, 'aria-label': '붙여 넣을 내용', placeholder: '쿠팡 주문목록이나 상품 페이지에서 복사한 글자, 추출기에서 복사한 내용, 상품명 목록을 붙여 넣으세요.' });
+      const take = (text) => { const r = I.parseText(text); if (r.error) { toast(r.error); return; } if (!r.items.length) { toast('상품명을 찾지 못했어요. 상품명이 들어 있는지 확인해 주세요.'); return; } ui.incoming = r.items; render(); window.scrollTo(0, 0); };
+      const file = h('input', { type: 'file', accept: '.csv,.json,.txt,.tsv', hidden: true, onchange: async (e) => { const f = e.target.files[0]; if (!f) return; const buf = await f.arrayBuffer(); let t; try { t = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (x) { t = new TextDecoder('euc-kr').decode(buf); } e.target.value = ''; take(t); } });
+      return h('div.card.stack', ta, h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => take(ta.value) }, '상품 찾기'), h('button.btn.full', { type: 'button', onclick: () => file.click() }, 'CSV·JSON 파일 가져오기')), file,
+        h('p.sub', 'CSV 첫 줄에는 상품명, 옵션, 가격, 주문일, URL, 특징 가운데 필요한 제목을 적어 주세요. 상품명은 꼭 있어야 해요.'));
+    },
+    manual() {
+      const f = productForm({});
+      return h('div.card.stack', f.el, h('div.acts', { style: 'margin-top:20px' }, h('button.btn.main.full', { type: 'button', onclick: () => { const v = f.read(); if (v.name.length < 2) { toast('상품명을 적어 주세요.'); f.focus(); return; } afterAdd(addProducts([v])); } }, '상품 추가하기')));
+    },
+    sample() {
+      return h('div.stack', h('div.list', RM.samples.map((s) => h('div.pick.big', { style: 'cursor:default' }, h('span.grow', h('div', s.name), h('div.sub', kb.CATS[E.classify(s)].name))))),
+        h('button.btn.main.full', { type: 'button', onclick: () => { const n = addSamples(); ui.tab = 'wait'; nav('queue'); toast(n ? '샘플 ' + n + '건을 넣었어요.' : '샘플이 이미 들어 있어요.'); } }, '샘플 6건 넣기'), h('p.sub', '연습용 가상 상품이에요. 실제 리뷰로 올리지 마세요.'));
+    },
+  };
+  function clearCaps() { if (ui.caps) ui.caps.urls.forEach((u) => URL.revokeObjectURL(u)); ui.caps = null; }
+  function addCaps(files) {
+    const imgs = files.filter((f) => /^image\//.test(f.type)); if (!imgs.length) return;
+    if (!ui.caps || ui.caps.forms) { clearCaps(); ui.caps = { files: [], one: true, forms: null, busy: false, urls: [] }; }
+    const room = 20 - ui.caps.files.length; if (imgs.length > room) toast('한 번에 20장까지 올릴 수 있어요.');
+    imgs.slice(0, room).forEach((f) => { ui.caps.files.push(f); ui.caps.urls.push(URL.createObjectURL(f)); }); render();
+  }
+  async function readCaps(c) {
+    c.busy = true; render();
+    const groups = c.one ? [c.files] : c.files.map((f) => [f]), cfg = aiReady(); let list = null, why = '';
+    const setP = (v) => { const b = document.querySelector('#capbusy i'); if (b) b.style.width = Math.round(v * 100) + '%'; };
+    if (cfg) { try { list = []; for (let i = 0; i < groups.length; i++) { list.push(await AI.readCapture(cfg, await Promise.all(groups[i].map(U.toAiImage)))); setP((i + 1) / groups.length); } } catch (e) { list = null; why = e.message; } }
+    if (!list) {
+      try { const texts = await U.readText(c.files, setP); c.texts = texts; list = c.one ? [I.parseCapture(texts.join('\n'))] : texts.map((t) => I.parseCapture(t)); }
+      catch (e) { c.busy = false; if (ui.caps === c) { render(); toast(e.message || '캡처를 읽지 못했어요.'); } return; }
+    }
+    c.busy = false; if (ui.caps !== c) return;
+    c.forms = list; if (route().name === 'add') render(); toast(why ? why + ' 기기 안에서 대신 읽었어요.' : list.some((p) => p.name) ? '읽은 내용을 확인해 주세요.' : '상품명을 찾지 못했어요. 직접 적어 주세요.');
+  }
+  function capForms(c) {
+    const fs = c.forms.map((o) => productForm(o, true));
+    return h('div.stack', fs.map((f, i) => h('div.card.stack', fs.length > 1 && h('h2', '상품 ' + (i + 1)), h('div.thumbs', (c.one ? c.urls : [c.urls[i]]).map((u) => h('img', { src: u, alt: '올린 캡처' }))), f.el)),
+      h('button.btn.main.full', { type: 'button', onclick: () => { const vs = fs.map((f) => f.read()).filter((v) => v.name.length > 1); if (!vs.length) { toast('상품명을 적어 주세요.'); fs[0].focus(); return; } const urls = c.urls; afterAdd(addProducts(vs)); urls.forEach((u) => URL.revokeObjectURL(u)); } }, fs.length > 1 ? '상품 ' + fs.length + '개 추가하기' : '상품 추가하기'),
+      h('button.btn.full', { type: 'button', onclick: () => { clearCaps(); render(); } }, '다시 올리기'));
+  }
+
+  /* 쿠팡 화면의 추출기와 주고받기 */
+  function hello() { if (window.opener) { try { window.opener.postMessage({ type: 'reviewmate:ready' }, '*'); } catch (e) { /* 연결이 끊긴 창 */ } } }
+  window.addEventListener('message', (e) => {
+    const ok = /^https:\/\/([a-z0-9-]+\.)*coupang\.com$/.test(e.origin) || (e.origin === location.origin && /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && e.source !== window);
+    if (!ok || !e.data || e.data.type !== 'reviewmate:items' || !Array.isArray(e.data.items)) return;
+    if (receive(e.data.items) && e.source) e.source.postMessage({ type: 'reviewmate:done' }, e.origin);
+  });
+
+  /* ================= 6단계 작성 ================= */
+  const STEPS = ['상품 등록', '사용 경험', '리뷰 설정', '생성 결과', '최종 점검', '복사 및 저장'];
+  function screenWrite(sub) {
+    let p = find(S.wiz); if (p && p.status !== 'wait' && !p.draft) p = null;
+    let step = Math.max(1, Math.min(6, +sub || 1)); if (!p) step = 1; else if (step > 3 && !p.draft) step = 3;
+    const bar = h('div.tabs', { role: 'tablist', 'aria-label': '작성 단계' }, STEPS.map((t, i) => h('button', { type: 'button', role: 'tab', 'aria-selected': String(i + 1 === step), disabled: (i > 0 && !p) || (i > 2 && !p.draft), onclick: () => nav('write/' + (i + 1)) }, t)));
+    requestAnimationFrame(() => { const b = bar.querySelector('[aria-selected=true]'); if (b) bar.scrollLeft = b.offsetLeft - bar.offsetLeft - 60; });
+    return [head('리뷰 작성', h('span.sub.num', step + ' / 6')), bar, p && step > 1 && h('p.sub', { style: 'margin-bottom:12px' }, p.name), WRITE[step - 1](p)];
+  }
+  const foot = (back, next, label, dis) => h('div.steps-foot', back && h('button.btn', { type: 'button', onclick: () => nav('write/' + back) }, '이전'), next && h('button.btn.main', { type: 'button', disabled: dis, onclick: typeof next === 'function' ? next : () => nav('write/' + next) }, label || '다음'));
+  const WRITE = [
+    function pickProduct(cur) {
+      const list = waiting(), box = h('div.list'), next = foot(null, 2, '다음', !cur);
+      const draw = (q) => box.replaceChildren(...list.filter((p) => !q || (p.name + p.option + p.brand).includes(q)).map((p) => h('label.pick.big', h('input', { type: 'radio', name: 'wp', checked: S.wiz === p.id, onchange: () => { S.wiz = p.id; save(); render(); } }), h('span.grow', h('div', p.name), h('div.sub', [p.sample && '샘플', p.option, p.draft && '초안 있음'].filter(Boolean).join(' · '))))));
+      draw('');
+      return h('div.stack', h('button.btn.soft.full', { type: 'button', onclick: () => { ui.back = 'write'; nav('add'); } }, '새 상품 등록'),
+        list.length > 8 && h('input', { type: 'search', placeholder: '상품명 검색', 'aria-label': '상품명 검색', oninput: (e) => draw(e.target.value.trim()) }), list.length ? box : h('div.card.empty', h('p.sub', '등록한 상품이 없어요. 새 상품을 먼저 등록해 주세요.')), next);
+    },
+    function experience(p) {
+      const x = p.exp, set = (k) => (v) => { x[k] = v; save(); };
+      const quick = (k, label, ph, opts) => {
+        const inp = h('input', { type: 'text', value: x[k], placeholder: ph, 'aria-label': label, oninput: (e) => { set(k)(e.target.value); mark(); } });
+        const chips = h('div.chips', { style: 'margin-top:8px' }, opts.map((o) => h('button.chip', { type: 'button', onclick: () => { inp.value = inp.value === o ? '' : o; set(k)(inp.value); mark(); } }, o)));
+        const mark = () => chips.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.textContent === inp.value))); mark();
+        return h('div.f', h('span', label), k === 'reason' ? U.voice(inp, label) : inp, chips);
+      };
+      const stars = h('div.stars', { role: 'group', 'aria-label': '별점' }), drawStars = () => stars.replaceChildren(...[1, 2, 3, 4, 5].map((n) => h('button' + (n <= x.rating ? '.on' : ''), { type: 'button', 'aria-label': n + '점', 'aria-pressed': String(n === x.rating), onclick: () => { set('rating')(x.rating === n ? 0 : n); drawStars(); } }, icon('star')))); drawStars();
+      return h('div.stack', h('div.card', h('div.f', h('span', '직접 써 본 느낌'), expField(p, 4)), quick('reason', '구매 계기', '예: 쓰던 제품이 떨어져서', ['쓰던 제품이 떨어져서', '선물하려고', '집에서 쓰려고', '후기가 좋아서'])),
+        h('div.card', quick('period', '사용 기간', '예: 2주', ['며칠', '일주일', '2주', '한 달', '3개월']), quick('place', '사용 장소', '예: 거실', ['집', '거실', '주방', '회사', '차 안']), h('div.f', h('span', '별점'), stars)),
+        h('div.card', h('div.f', h('span', '구매 유형'), seg({ buy: '일반 구매', trial: '쿠팡 체험단' }, x.mode, set('mode'), '구매 유형')), h('div.f', h('span', '재구매 의사'), seg({ '': '안 밝힘', yes: '있음', no: '없음', unsure: '더 써 보고' }, x.repurchase, set('repurchase'), '재구매 의사'))),
+        foot(1, 3));
+    },
+    function options(p) {
+      const st = settingsOf(p), put = (k, v) => { p.settings = Object.assign({}, p.settings, { [k]: v }); save(); };
+      const make = async () => { p.mods = {}; await writeDraft(p); ui.edit.delete(p.id); nav('write/4'); };
+      const card = h('div.stack', settingsForm(st, put),
+        h('div.card.row.wrap', h('button.btn.small', { type: 'button', onclick: () => pickTemplate(p) }, '양식 불러오기'), h('button.btn.small', { type: 'button', onclick: () => saveTemplate(p) }, '이 설정을 양식으로 저장')),
+        aiOn() && h('p.sub', AI.PROVIDERS[aiCfg.provider].name + '로 써요. 연결이 안 되면 앱 엔진이 대신 써요.'),
+        busy.has(p.id) ? h('div.steps-foot', h('button.btn.main', { type: 'button', disabled: true }, '쓰는 중이에요')) : foot(2, make, p.draft ? '다시 만들기' : '리뷰 만들기'));
+      return card;
+    },
+    function result(p) {
+      if (busy.has(p.id)) return h('div.card', h('p', 'AI가 쓰고 있어요. 보통 1분 안에 끝나요.'));
+      const rw = async (k) => {
+        const r = E.applyRewrite(p.mods || {}, k, settingsOf(p), ko.sentences(p.exp.text).some((s) => ko.polarity(s) > 0));
+        if (r.same) { toast(r.msg); return; }
+        const seed = p.seed || 0, before = p.mods; ui.edit.delete(p.id);
+        const u = p.draft; p.mods = r.mods; p.seed = seed + 1; const job = writeDraft(p, { rewrite: k });
+        const st = undo.get(p.id); if (st && st.length) st[st.length - 1] = JSON.stringify({ draft: u, mods: before, seed });
+        await job; render(); toast(r.msg, { label: '되돌리기', run: () => { undoDraft(p); render(); } });
+      };
+      const u = (undo.get(p.id) || []).length;
+      return h('div.stack', h('div.card', draftEditor(p)),
+        h('div.card.stack', h('h2', '원클릭 재작성'), h('div.chips', Object.entries(E.REWRITES).map(([k, t]) => h('button.chip', { type: 'button', onclick: () => rw(k) }, t))),
+          h('div.row.wrap', { style: 'gap:4px 16px' }, h('button.link', { type: 'button', onclick: async () => { p.seed = (p.seed || 0) + 1; p.mods = {}; await writeDraft(p); render(); toast('새로 썼어요.'); } }, '처음부터 새로 쓰기'), u > 0 && h('button.link', { type: 'button', onclick: () => { undoDraft(p); render(); } }, '이전 글로 되돌리기'))),
+        foot(3, 5));
+    },
+    function finalCheck(p) {
+      const ev = evalOf(p), fixable = ev.items.some((x) => !x.ok && (x.id === 'closing' || x.id === 'trial'));
+      return h('div.stack', h('div.card.stack', h('div', h('div.score.num', ev.score + '점'), h('p.sub', SCORE_NOTE)), checklist(ev), fixable && h('button.btn.soft.full', { type: 'button', onclick: () => { fixFixed(p); render(); toast('빠진 고정 문구를 채웠어요.'); } }, '빠진 고정 문구 채우기')), foot(4, 6));
+    },
+    function finish(p) {
+      return h('div.stack', h('div.card.stack', h('div', h('h3.sub', '제목'), h('p', { style: 'font-weight:600' }, titleOf(p))), h('div', h('h3.sub', '본문 ' + n2(ko.len(p.draft.body)) + '자'), h('div.draft.clip', p.draft.body)),
+        h('div.acts', approveBtn(p), h('div.two', copyBtn('제목만 복사', () => titleOf(p), '제목을 복사했어요.', ''), copyBtn('본문만 복사', () => p.draft.body, '본문을 복사했어요.', '')),
+          h('div.two', h('button.btn', { type: 'button', onclick: () => { toHistory(p); toast('보관함에 저장했어요.'); } }, '보관함에 저장'), h('button.btn', { type: 'button', onclick: () => saveTemplate(p) }, '양식으로 저장')),
+          p.status === 'wait' && h('button.btn', { type: 'button', onclick: () => { markDone(p); nav('queue'); } }, '등록 완료 표시'))),
+        h('div.card.stack', h('h2', '함께 올리면 좋은 사진'), photoList(p)), foot(5, () => { S.wiz = ''; save(); nav('write/1'); }, '다른 상품 쓰기'));
+    },
+  ];
+
+  function settingsForm(st, put) {
+    const cur = Object.assign({}, st), g = 'len' + uid(), set = (k, v) => { cur[k] = v; put(k, v); };
+    const num = (k, label) => h('label.f', h('span', label), h('input', { type: 'number', inputmode: 'numeric', min: 100, max: 3000, step: 50, value: cur[k], onchange: (e) => { const v = Math.max(100, Math.min(3000, Math.round(+e.target.value) || 700)); set(k, v); if (cur.customMax < cur.customMin + 80) set('customMax', Math.min(3000, cur.customMin + 200)); lo.value = cur.customMin; hi.value = cur.customMax; } }));
+    const cust = h('div.grid2', { hidden: cur.length !== 'custom' }, num('customMin', '최소 글자 수'), num('customMax', '최대 글자 수')), [lo, hi] = cust.querySelectorAll('input');
+    const pts = h('div', { hidden: cur.checkpoints === false }, h('label.f', h('span', '체크포인트 개수'), h('select', { value: String(cur.points || 0), onchange: (e) => set('points', +e.target.value) }, h('option', { value: '0' }, '분량에 맞게 자동'), [3, 4, 5, 6].map((n) => h('option', { value: String(n) }, n + '개')))));
+    return h('div.stack',
+      h('div.card', h('h2', '분량'), Object.entries(E.MODES).map(([k, m]) => h('label.pick', h('input', { type: 'radio', name: g, checked: cur.length === k, onchange: () => { set('length', k); cust.hidden = k !== 'custom'; } }), h('span.grow', m.name), h('span.sub.num', m.hint))), cust),
+      h('div.card.stack', h('h2', '말투'), seg(E.TONES, cur.tone, (k) => set('tone', k), '말투')),
+      h('div.card.stack', h('label.switch', h('span', '✅ 체크포인트로 장점 정리'), h('input', { type: 'checkbox', role: 'switch', checked: cur.checkpoints !== false, onchange: (e) => { set('checkpoints', e.target.checked); pts.hidden = !e.target.checked; } })), pts));
+  }
+  const SET_KEYS = ['length', 'tone', 'checkpoints', 'points', 'customMin', 'customMax'];
+  function saveTemplate(p) {
+    const st = settingsOf(p), inp = h('input', { type: 'text', autofocus: true, 'aria-label': '양식 이름', placeholder: '예: 식품 상세 리뷰', value: kb.CATS[E.classify(p)].name.split('/')[0] + ' ' + E.MODES[st.length].name });
+    sheet((close) => [h('h2', '양식으로 저장'), h('p.sub', '분량, 말투, 체크포인트와 구매 유형, 사용 장소, 구매 계기를 저장해요.'), inp, h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => {
+      const name = E.clean(inp.value).slice(0, 40); if (!name) { toast('양식 이름을 적어 주세요.'); return; }
+      const t = { id: uid(), name, at: Date.now(), settings: Object.fromEntries(SET_KEYS.map((k) => [k, st[k]])), exp: { reason: p.exp.reason, place: p.exp.place, mode: p.exp.mode } };
+      const i = S.templates.findIndex((x) => x.name === name); if (i >= 0) S.templates[i] = t; else S.templates.unshift(t);
+      save(); close(() => toast('양식을 저장했어요.'));
+    } }, '저장'))]);
+  }
+  function applyTemplate(p, t) { p.settings = Object.assign({}, t.settings); ['reason', 'place'].forEach((k) => { if (!p.exp[k] && t.exp[k]) p.exp[k] = t.exp[k]; }); p.exp.mode = t.exp.mode; save(); }
+  function templateText(t) { return [E.MODES[t.settings.length].name, E.TONES[t.settings.tone], t.settings.checkpoints === false ? '줄글' : '체크포인트', t.exp.mode === 'trial' && '체험단'].filter(Boolean).join(' · '); }
+  function pickTemplate(p) {
+    if (!S.templates.length) { toast('저장한 양식이 아직 없어요.'); return; }
+    sheet((close) => [h('h2', '양식 불러오기'), h('div.list', S.templates.map((t) => h('button.item-head', { type: 'button', onclick: () => { applyTemplate(p, t); close(() => { render(); toast('"' + t.name + '" 양식을 불러왔어요.'); }); } }, h('div.grow', h('div.name', t.name), h('div.sub', templateText(t)))))), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]);
+  }
+
+  /* ================= 보관함 ================= */
+  function screenLibrary() {
+    return [head('보관함'), tabs({ history: '히스토리 ' + S.history.length, templates: '양식 ' + S.templates.length }, ui.lib, (k) => { ui.lib = k; ui.hopen = null; render(); }), ui.lib === 'history' ? historyView() : templateView()];
+  }
+  function historyView() {
+    if (!S.history.length) return h('div.card.empty', h('p.sub', '승인하거나 저장한 리뷰가 여기에 모여요.'));
+    const box = h('div');
+    const draw = () => {
+      const q = ui.q.trim().toLowerCase(), list = S.history.filter((x) => !q || (x.name + ' ' + x.option + ' ' + x.title + ' ' + x.body).toLowerCase().includes(q));
+      box.replaceChildren(list.length ? h('div.list', list.map(row)) : h('div.card.empty', h('p.sub', '찾는 리뷰가 없어요.')));
+    };
+    const row = (x) => {
+      const open = ui.hopen === x.id;
+      return h('section.item' + (open ? '.open' : ''), h('button.item-head', { type: 'button', 'aria-expanded': String(open), onclick: () => { ui.hopen = open ? null : x.id; draw(); } }, h('div.grow', h('div.name', x.title || x.name), h('div.sub', x.name), h('div.sub', [day(x.at), n2(x.count) + '자', x.posted ? '등록 완료' : '등록 전', x.trial && '체험단', x.sample && '샘플'].filter(Boolean).join(' · '))), icon('chev', 'chev')),
+        open && h('div.item-body.stack', h('div.draft', x.body), h('div.row.wrap', copyBtn('본문 복사', () => x.body, '본문을 복사했어요.'), copyBtn('제목만 복사', () => x.title, '제목을 복사했어요.'),
+          find(x.pid) && h('button.btn.small', { type: 'button', onclick: () => { const p = find(x.pid); p.status = 'wait'; S.wiz = p.id; save(); nav('write/4'); } }, '이어서 고치기'),
+          h('button.btn.small.warn', { type: 'button', onclick: () => { const i = S.history.indexOf(x); S.history.splice(i, 1); save(); render(); toast('삭제했어요.', { label: '되돌리기', run: () => { S.history.splice(i, 0, x); save(); render(); } }); } }, '삭제'))));
+    };
+    draw();
+    return h('div.stack', h('input', { type: 'search', value: ui.q, placeholder: '상품명, 제목, 본문 검색', 'aria-label': '히스토리 검색', oninput: (e) => { ui.q = e.target.value; draw(); } }), box);
+  }
+  function templateView() {
+    if (!S.templates.length) return h('div.card.empty', h('p.sub', '리뷰 작성의 설정 단계에서 자주 쓰는 설정을 양식으로 저장할 수 있어요.'));
+    return h('div.list', S.templates.map((t) => h('div.pick.big', { style: 'cursor:default' }, h('span.grow', h('div', { style: 'font-weight:600' }, t.name), h('div.sub', templateText(t))),
+      h('button.btn.small', { type: 'button', onclick: () => { S.settings = Object.assign({}, S.settings, t.settings); save(); toast('기본 설정으로 정했어요. 새로 쓰는 초안부터 적용돼요.'); } }, '기본으로'),
+      h('button.btn.small.warn', { type: 'button', onclick: () => { const i = S.templates.indexOf(t); S.templates.splice(i, 1); save(); render(); toast('삭제했어요.', { label: '되돌리기', run: () => { S.templates.splice(i, 0, t); save(); render(); } }); } }, '삭제'))));
+  }
+
+  /* ================= 설정 ================= */
+  let installEvt = null;
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (route().name === 'settings') render(); });
+  function screenSettings() {
+    const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restore(f); } });
+    return [head('설정'), h('div.gap',
+      h('section.stack', h('h2', '새 초안의 기본 설정'), settingsForm(S.settings, (k, v) => { S.settings[k] = v; save(); })),
+      h('section.stack', h('h2', 'AI 연결(선택)'), aiForm()),
+      h('section.stack', h('h2', '백업과 옮기기'), h('div.card.stack', h('p', '내용은 이 기기의 브라우저에만 저장돼요. 다른 휴대폰이나 PC로 옮기려면 백업 파일을 만들어 그 기기에서 불러오세요. API 키는 백업에 들어가지 않아요.'), h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: backup }, '백업 파일 만들기'), h('button.btn.small', { type: 'button', onclick: () => file.click() }, '백업 불러오기')), file)),
+      installEvt && h('div.card', h('button.btn.soft.full', { type: 'button', onclick: async () => { const e = installEvt; installEvt = null; e.prompt(); await e.userChoice; render(); } }, '홈 화면에 앱으로 추가')),
+      h('div.row.between', h('span.sub', '리뷰메이트 ' + VERSION), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '모든 내용을 지울까요?', text: '상품, 초안, 히스토리, 양식과 저장한 API 키를 이 기기에서 지워요. 되돌릴 수 없어요.', yes: '모두 지우기', danger: true })) { localStorage.removeItem(AI_KEY); aiCfg = loadAi(); S = DEFAULTS(); S.seeded = true; save(); undo.clear(); nav('queue'); toast('모두 지웠어요.'); } } }, '모든 내용 지우기')))];
+  }
+  function aiForm() {
+    const P = AI.PROVIDERS, pv = aiCfg.provider, info = P[pv], dl = h('datalist', { id: 'models' });
+    const key = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: info.keyHint, value: aiCfg.keys[pv] || '', oninput: (e) => { aiCfg.keys[pv] = e.target.value.trim(); if (!aiCfg.keys[pv]) { aiCfg.on = false; sw.checked = false; } saveAi(); sw.disabled = !aiCfg.keys[pv]; } });
+    const model = h('input', { type: 'text', list: 'models', autocomplete: 'off', spellcheck: 'false', placeholder: info.model, value: aiCfg.models[pv] || '', oninput: (e) => { aiCfg.models[pv] = e.target.value.trim(); saveAi(); } });
+    const sw = h('input', { type: 'checkbox', role: 'switch', checked: aiCfg.on && !!aiReady(), disabled: !aiReady(), onchange: (e) => { aiCfg.on = e.target.checked; saveAi(); } });
+    const lm = h('button.btn.small', { type: 'button', onclick: async () => { const c = aiReady(); if (!c) { toast('API 키를 먼저 넣어 주세요.'); return; } lm.disabled = true; try { const l = await AI.listModels(c); dl.replaceChildren(...l.map((m) => h('option', { value: m }))); toast('모델 ' + l.length + '개를 불러왔어요. 모델 칸을 눌러 고르세요.'); model.focus(); } catch (e) { toast(e.message); } lm.disabled = false; } }, '모델 목록 불러오기');
+    return h('div.card', h('p', { style: 'margin-bottom:16px' }, '키가 없어도 모든 기능을 쓸 수 있어요. 키를 넣으면 AI가 초안과 재작성을 맡고 캡처도 더 정확하게 읽어요.'),
+      seg(Object.fromEntries(Object.keys(P).map((k) => [k, P[k].name])), pv, (k) => { aiCfg.provider = k; saveAi(); render(); }, 'AI 회사'), h('div', { style: 'height:16px' }),
+      h('label.f', h('span', info.name + ' API 키'), key), h('label.f', h('span', '모델(비워 두면 ' + info.model + ')'), model), dl, h('div', { style: 'margin-top:12px' }, lm),
+      h('label.switch', { style: 'margin-top:8px' }, h('span', '초안을 AI로 쓰기'), sw),
+      h('p.sub', '키는 이 브라우저에만 저장되고, 상품 정보와 경험은 ' + info.name + '로 바로 전송돼요. 사용 요금은 키 주인에게 청구돼요.'));
+  }
+  function backup() {
+    const blob = new Blob([JSON.stringify({ app: 'reviewmate-backup', v: 1, at: new Date().toISOString(), data: S })], { type: 'application/json' }), u = URL.createObjectURL(blob), d = new Date();
+    const a = h('a', { href: u, download: '리뷰메이트_백업_' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '.json' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000); toast('백업 파일을 만들었어요.');
+  }
+  async function restore(f) {
+    let j; try { j = JSON.parse(await f.text()); } catch (e) { j = null; }
+    if (!j || j.app !== 'reviewmate-backup' || !j.data) { toast('리뷰메이트 백업 파일이 아니에요.'); return; }
+    const d = tidy(j.data);
+    if (!(await confirmSheet({ title: '백업을 불러올까요?', text: '상품 ' + d.products.length + '개, 히스토리 ' + d.history.length + '건을 지금 내용에 합쳐요. 같은 상품은 백업 내용으로 바뀌어요.', yes: '불러오기' }))) return;
+    ['products', 'history', 'templates'].forEach((k) => { const ids = new Set(d[k].map((x) => x.id)); S[k] = d[k].concat(S[k].filter((x) => !ids.has(x.id))); }); // 백업에 있던 내용이 우선
+    const seen = new Set(); S.products = S.products.filter((p) => { if (!p.sample) return true; if (seen.has(p.sampleName)) return false; seen.add(p.sampleName); return true; });
+    S.history.sort((a, b) => b.at - a.at); S.settings = d.settings; save(); render(); toast('백업을 불러왔어요.');
+  }
+
+  /* ================= 시작 ================= */
+  const SCREENS = { queue: screenQueue, add: screenAdd, write: screenWrite, library: screenLibrary, settings: screenSettings };
+  let base = false, leaving = 0;
+  window.addEventListener('popstate', (e) => {
+    if (U.onPop()) return;
+    // 첫 화면에서 뒤로 가기를 눌러도 앱이 바로 닫히지 않게 한다
+    if (e.state && e.state.base) {
+      if (Date.now() - leaving < 2500) { history.back(); return; }
+      leaving = Date.now(); history.pushState({ top: 1 }, ''); toast('뒤로 가기를 한 번 더 누르면 앱이 닫혀요.');
+    }
+  });
+  window.addEventListener('hashchange', () => { if (!U.sheetOpen()) render(); });
+  document.addEventListener('pointerdown', () => { if (!base) { base = true; if (history.length <= 2 || matchMedia('(display-mode: standalone)').matches) { history.replaceState({ base: 1 }, ''); history.pushState({ top: 1 }, ''); } } }, { capture: true });
+  window.addEventListener('storage', (e) => { if (e.key === KEY && !ui.edit.size) { S = load(); if (!/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName)) render(); } if (e.key === AI_KEY) aiCfg = loadAi(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && returning) { const p = find(returning); returning = null; if (p && p.status === 'wait' && !U.sheetOpen()) setTimeout(() => afterApprove(p), 300); } });
+  document.addEventListener('paste', (e) => { if (route().name !== 'add' || ui.add !== 'capture') return; const f = Array.from((e.clipboardData || {}).files || []); if (f.length) { e.preventDefault(); addCaps(f); } });
+
+  if (!S.seeded) { S.seeded = true; if (!S.products.length) addSamples(); save(); }
+  render();
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
