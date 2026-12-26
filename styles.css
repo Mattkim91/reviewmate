@@ -85,7 +85,7 @@ main { max-width: 760px; margin: 0 auto; padding: calc(20px + env(safe-area-inse
 label.f, .f { display: block; }
 .f > span, .flabel { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; color: #3b434b; }
 .f + .f { margin-top: 16px; }
-input[type=text], input[type=number], input[type=date], input[type=search], input[type=password], input[type=url], select, textarea {
+input[type=text], input[type=number], input[type=date], input[type=time], input[type=search], input[type=password], input[type=url], select, textarea {
   width: 100%; min-height: 48px; padding: 11px 14px; border: 0; border-radius: 12px; background: var(--fill); font-size: 16px; line-height: 1.5; -webkit-appearance: none; appearance: none; }
 select { background: var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' fill='none' stroke='%235d666f' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M5 8l5 5 5-5'/%3E%3C/svg%3E") right 12px center no-repeat; padding-right: 38px; }
 textarea { resize: none; display: block; }
@@ -177,3 +177,13 @@ body:has(.steps-foot) #toast { bottom: calc(var(--nav-h) + 84px + env(safe-area-
   #toast { left: calc(50% + 110px); bottom: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* 찾아 넣은 상세정보 */
+.facts { background: var(--fill); border-radius: 12px; padding: 0 14px; font-size: 15px; }
+.facts summary { min-height: 44px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-weight: 500; list-style: none; }
+.facts summary::-webkit-details-marker { display: none; }
+.facts summary::after { content: '보기'; color: var(--sub); text-decoration: underline; text-underline-offset: 3px; }
+.facts[open] summary::after { content: '접기'; }
+.facts ul { padding-bottom: 8px; }
+.facts li { display: flex; align-items: center; gap: 8px; }
+.facts a.link { display: inline-flex; align-items: center; }

@@ -1,9 +1,10 @@
-/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~4를 붙인다: node tools/check.js 4)
+/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~5를 붙인다: node tools/check.js 4)
    1) 샘플 6건을 앱과 같은 방식으로 일괄 생성해 필수 규칙을 확인
    2) 분량 7종, 말투 3종, 재작성 8종, 품목 48종을 섞어 같은 규칙을 넓게 확인
-   3) 말투 변환과 경험 문장  4) 말로 한 요청, 눌러 넣는 경험, 내 정보와 다시 주문한 기록 */
+   3) 말투 변환과 경험 문장  4) 말로 한 요청, 눌러 넣는 경험, 내 정보와 다시 주문한 기록
+   5) 주문목록 캡처에서 읽은 글자를 상품으로 나누기 */
 const path = require('path');
-['korean', 'kb', 'engine', 'request', 'samples'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
+['korean', 'kb', 'engine', 'request', 'samples', 'import'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
 const { engine: E, request: Q, kb, ko, samples } = globalThis.RM;
 const only = process.argv[2] || '', part = (n) => !only || only === String(n);
 let bad = 0, total = 0;
@@ -163,6 +164,27 @@ Object.keys(NAMES).forEach((cat) => NAMES[cat].forEach((name, ni) => {
 }));
 total++; { const b = '첫 문단이에요.\n\n✅ 하나\n내용이에요.\n\n' + kb.CLOSING, x = E.putIn(b, '향이 은은했어요'); if (!x.startsWith('첫 문단이에요. 향이 은은했어요.\n\n✅') || E.takeOut(x, '향이 은은했어요') !== b) fail('직접 고친 글', x); }
 
+}
+if (part(5)) {
+  console.log('5) 주문목록 캡처');
+  const I = globalThis.RM.importer, show = (r) => r.items.map((p) => [p.name, p.option, p.price, p.orderDate].join('|')).join(' / ');
+  const eq = (where, got, want) => { total++; if (got !== want) fail(where, '\n    나온 값 ' + got + '\n    맞는 값 ' + want); };
+  // 실제로 글자 인식이 내놓은 모양 그대로(가상 상품)
+  const A1 = '주문목록\n2026. 12. 20 주문                   주문 상세보기 >\n배송완료 .12/21(일) 도착\n모의 순한 물티슈 TE, 1000, 10팩\n12,900 원 - 17\n장바구니 담기\n모의 제주 감귤, 5<0, 1박스\n18,500 원 ㆍ2개\n장바구니 담기\n교환, 반품 신청                배송 조회\n취소완료\n모의 도자기 화분, 중형, 1개\n7,700 원 - 174\n장바구니 담기\n2026. 12. 18 주문                   주문 MME] >\n상품준비중 ㆍ니일(월) 도착 예정\n모의 저소음 무선 마우스, 블랙, 1개\n21,000 원 ㆍ1개\n장바구니 담기\n배송완료. 12/19(금) 도착\n모의 실내용 섬유유연제 리필 코튼향,\n21, 2개\n9,800 원 ㆍ1개';
+  const A2 = A1.replace('TE, 1000', '캡형, 100매').replace('5<0', '50').replace('21, 2개', '2L, 2개');
+  const r = I.parseShots([A1], [A2]);
+  eq('두 번 읽어 합치기', show(r), '모의 순한 물티슈 캡형|100매, 10팩|12900|2026-12-20 / 모의 제주 감귤|1박스, 2개 주문|18500|2026-12-20 / 모의 실내용 섬유유연제 리필 코튼향|2L, 2개|9800|2026-12-18');
+  eq('오는 중, 취소한 상품은 뺌', r.coming + ',' + r.dead, '1,1');
+  eq('알 수 없는 숫자는 빼고 표시', String(!!r.items[1].odd), 'true');
+  const W = '리뷰 관리\n작성 가능한 리뷰 3           작성한 리뷰\n모의 순한 물티슈 캡형, 100매, 10팩\n12/21 배송\n리뷰 작성하기\n모의 두꺼운 겨울 양말 5켤레, 그레이\n12/15 배송\n모의 유아 자석블록, 100피스\n12/14 배송';
+  eq('리뷰 작성 목록', show(I.parseShots([W])), '모의 순한 물티슈 캡형|100매, 10팩|| / 모의 두꺼운 겨울 양말 5켤레|그레이|| / 모의 유아 자석블록|100피스||');
+  eq('겹쳐 찍은 캡처는 한 번만', String(I.parseShots([A2, W, A2]).items.length), '5');
+  eq('상품 화면은 목록이 아님', String(I.parseShot('모의 저자극 샴푸 500ml\n15,900원\n로켓배송\n장바구니 담기 바로구매').list), 'false');
+  eq('주문과 무관한 사진', String(I.parseShot('오늘 날씨\n맑음 12도\n내일은 비').list), 'false');
+  const n = (a, b) => I.near({ name: a }, { name: b });
+  eq('같은 상품', [n('모의 순한 물티슈 캡형, 100매', '모의 순한 물터슈 캡형, 100매'), n('모의 순한 물티슈 캡형 도톰한 엠보…', '모의 순한 물티슈 캡형 도톰한 엠보싱, 100매')].join(), 'true,true');
+  eq('다른 옵션', [n('모의 베이직 반팔 티셔츠, 블랙', '모의 베이직 반팔 티셔츠, 블루'), n('모의 두꺼운 양말, L', '모의 두꺼운 양말, M'), n('모의 물티슈 100매', '모의 물티슈 70매')].join(), 'false,false,false');
+  eq('다음 주에 다시 올린 상품', String(I.same(Object.assign({}, r.items[1], { name: '모의 제주 감글' }), I.normalize({ name: '모의 제주 감귤', option: '5kg, 1박스', price: '18500', orderDate: '2026-12-20', orders: ['2026-12-20'] }))), 'true');
 }
 console.log(bad ? '\n결과: ' + total + '건 중 문제 ' + bad + '개' : '\n결과: ' + total + '건 모두 통과');
 process.exit(bad ? 1 : 0);

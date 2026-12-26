@@ -135,16 +135,23 @@
     }));
   }
   /* 사진은 이 기기 안에서만 읽는다. 인식 도구만 처음 한 번 내려받는다. */
-  async function readText(files, onProgress) {
+  async function readText(files, onProgress, width = 1500) {
     await loadTess();
     let i = 0; const out = [];
     const w = await g.Tesseract.createWorker(['kor', 'eng'], 1, { logger: (m) => { if (m.status === 'recognizing text') onProgress((i + m.progress) / files.length); }, errorHandler: () => {} });
     try {
       await w.setParameters({ preserve_interword_spaces: '1' });
-      for (; i < files.length; i++) { const c = await toCanvas(files[i], { min: 1500, max: 6000, gray: true }); out.push((await w.recognize(c)).data.text); }
+      for (; i < files.length; i++) { const c = await toCanvas(files[i], { min: width, max: 7000, gray: true }); out.push((await w.recognize(c)).data.text); }
     } finally { await w.terminate(); }
     return out;
   }
 
-  RM.ui = { h, icon, toast, sheet, closeSheet, onPop, confirmSheet, copy, copyNow, voice, grow, toAiImage, readText, sheetOpen: () => !!cur };
+  // 크기를 달리해 두 번 읽는다. 서로 다르게 읽은 글자를 가려내기 위해서다
+  async function readTwice(files, onProgress) {
+    const at = [0, 0], go = (i, w) => readText(files, (v) => { at[i] = v; onProgress((at[0] + at[1]) / 2); }, w);
+    if ((navigator.hardwareConcurrency || 2) >= 4) return Promise.all([go(0, 1500), go(1, 2000)]);
+    return [await go(0, 1500), await go(1, 2000)];
+  }
+
+  RM.ui = { h, icon, toast, sheet, closeSheet, onPop, confirmSheet, copy, copyNow, voice, grow, toAiImage, readText, readTwice, sheetOpen: () => !!cur };
 })(window);

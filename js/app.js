@@ -3,7 +3,7 @@
   'use strict';
   const { engine: E, request: Q, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -13,7 +13,7 @@
 
   /* ================= 저장 ================= */
   const EMPTY_EXP = { text: '', reason: '', period: '', place: '', rating: 0, mode: 'buy', repurchase: '' };
-  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, profile: { home: '', care: [] }, wiz: '', seeded: false });
+  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, profile: { home: '', care: [] }, wiz: '', seeded: false, lastIn: 0, alarm: { day: 0, time: '20:00' } });
   let S = load();
   let aiCfg = loadAi();
 
@@ -21,6 +21,7 @@
     const o = Object.assign(DEFAULTS(), d && typeof d === 'object' ? d : {});
     ['products', 'history', 'templates'].forEach((k) => { if (!Array.isArray(o[k])) o[k] = []; });
     o.settings = Object.assign(DEFAULTS().settings, o.settings);
+    o.alarm = Object.assign(DEFAULTS().alarm, o.alarm);
     const me = Object.assign({}, o.profile); o.profile = { home: kb.HOMES[me.home] ? me.home : '', care: (Array.isArray(me.care) ? me.care : []).filter((k) => kb.CARES[k]) };
     o.products = o.products.filter((p) => p && p.name).map((p) => Object.assign({ status: 'wait', addedAt: Date.now(), features: [] }, p, { id: String(p.id || uid()), exp: Object.assign({}, EMPTY_EXP, p.exp) }));
     return o;
@@ -31,17 +32,19 @@
     try { localStorage.setItem(KEY, JSON.stringify(S)); saveWarned = false; }
     catch (e) { if (!saveWarned) { saveWarned = true; toast('저장 공간이 부족해요. 보관함에서 오래된 기록을 지워 주세요.'); } }
   }
-  function loadAi() { try { return Object.assign({ on: false, provider: 'openai', keys: {}, models: {} }, JSON.parse(localStorage.getItem(AI_KEY))); } catch (e) { return { on: false, provider: 'openai', keys: {}, models: {} }; } }
+  // auto: 상품을 넣을 때마다 AI가 바로 움직일지. 예전부터 키를 쓰던 기기에서는 요금이 갑자기 늘지 않게 꺼 둔 채로 시작한다
+  function loadAi() { const d = { on: false, auto: true, provider: 'openai', keys: {}, models: {} }; try { const o = JSON.parse(localStorage.getItem(AI_KEY)); return Object.assign(d, o && Object.values(o.keys || {}).some(Boolean) ? { auto: false } : null, o); } catch (e) { return d; } }
   function saveAi() { try { localStorage.setItem(AI_KEY, JSON.stringify(aiCfg)); } catch (e) { toast('저장하지 못했어요.'); } }
   const aiReady = () => { const p = aiCfg.provider, key = (aiCfg.keys[p] || '').trim(); return key ? { provider: p, key, model: (aiCfg.models[p] || '').trim() || AI.PROVIDERS[p].model } : null; };
   const aiOn = () => (aiCfg.on ? aiReady() : null);
+  const AUTO_MAX = 20, handsFree = () => !aiOn() || aiCfg.auto; // AI를 켰으면 자동 실행을 허락한 경우에만 스스로 쓴다
 
   const find = (id) => S.products.find((p) => p.id === id);
   const waiting = () => S.products.filter((p) => p.status === 'wait');
   const settingsOf = (p) => Object.assign({}, S.settings, p.settings);
 
   // 주문목록과 상품 페이지는 옵션을 다르게 적는다("1개, 600g"와 "600g × 1개"). 그래서 쿠팡 번호로 먼저 맞춘다.
-  function findSame(p) {
+  function findSame(p, skip) {
     const num = (u, re) => ((String(u || '').match(re) || [])[1] || ''), pid = (x) => num(x.url, /products\/(\d+)/), vid = (x) => num(x.url, /vendorItemId=(\d+)/);
     const core = (t) => String(t || '').replace(/,?\s*\d+개 주문$/, '');
     const clash = (x) => !!(vid(x) && vid(p) && vid(x) !== vid(p)); // 색상처럼 정말 다른 옵션
@@ -49,12 +52,13 @@
     return mine.find((x) => vid(x) && vid(x) === vid(p))
       || same.find((x) => (x.option && core(x.option) === core(p.option)) || (!clash(x) && (!x.option || !p.option)))
       || (same.length === 1 && !clash(same[0]) && !(same[0].orderDate && p.orderDate) ? same[0] : null)
-      || mine.find((x) => !(pid(x) && pid(p)) && !clash(x) && x.name === p.name && core(x.option) === core(p.option));
+      || mine.find((x) => !(pid(x) && pid(p)) && !clash(x) && x.name === p.name && core(x.option) === core(p.option))
+      || (p.shot ? mine.find((x) => !(skip || []).includes(x.id) && I.same(p, x)) : null);
   }
   function addProducts(list) {
     let added = 0, merged = 0; const ids = [];
     list.forEach((raw) => {
-      const p = I.normalize(raw), old = findSame(p);
+      const p = Object.assign(I.normalize(raw), raw.shot && { shot: true }, raw.odd && { odd: true }), old = findSame(p, ids);
       if (old) {
         ['brand', 'type', 'option', 'color', 'volume', 'price', 'origin', 'usage', 'orderDate', 'url', 'path'].forEach((k) => { if (!old[k] && p[k]) old[k] = p[k]; });
         if (/\/products\/\d/.test(p.url) && !/\/products\/\d/.test(old.url)) old.url = p.url;
@@ -66,6 +70,7 @@
       if (raw.category) it.category = raw.category;
       S.products.push(it); added++; ids.push(it.id);
     });
+    if (list.some((x) => !x.sample)) S.lastIn = Date.now();
     save(); if (added && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     return { added, merged, ids };
   }
@@ -117,19 +122,99 @@
   const oneLine = (d) => d.mode === 'one';
   function lengthOk(d) { const n = ko.len(oneLine(d) ? d.body.split('\n')[0] : d.body); return n >= d.min && n <= d.max; }
 
-  let bulk = null;
-  async function runBulk(intro) {
-    const targets = waiting().filter((p) => !p.draft); if (!targets.length || bulk) return;
-    const avoid = new Set(); let failed = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
-    for (const p of targets) {
-      if (bulk.stop) break;
-      const r = await writeDraft(p, { avoid, quiet: true }); r.keys.forEach((k) => avoid.add(k)); if (r.failed) failed++;
-      bulk.i++; const b = document.querySelector('#bulkbar i'), t = $('bulktext'); if (b) b.style.width = (bulk.i / bulk.n) * 100 + '%'; if (t) t.textContent = bulk.i + ' / ' + bulk.n + ' 작성 중';
-      await new Promise((ok) => setTimeout(ok, 40));
+  /* 상품 상세정보 찾기(AI를 켰을 때만). 빈칸만 채우고, 어디서 찾았는지 함께 남겨 검토할 때 볼 수 있게 한다 */
+  const needDetails = (p) => !p.sample && !p.looked && (p.features || []).length < 2;
+  async function findDetails(p, force) {
+    const cfg = aiOn(); if (!cfg || (!force && !needDetails(p))) return false;
+    busy.add(p.id); refresh(p.id);
+    try {
+      const r = await AI.lookup(cfg, p); p.looked = Date.now(); p.facts = [];
+      r.facts.forEach((f) => {
+        if (f.kind === 'feature') { if ((p.features || []).includes(f.text) || (p.features || []).length >= 8) return; p.features = (p.features || []).concat(f.text); }
+        else { if (p[f.kind]) return; p[f.kind] = f.text; }
+        p.facts.push(f);
+      });
+      if (!p.facts.length) delete p.facts; save(); return !!p.facts;
+    } catch (e) { if (force) toast(e.message); return false; } finally { busy.delete(p.id); refresh(p.id); }
+  }
+  async function dropFact(p, f) {
+    if (f.kind === 'feature') p.features = p.features.filter((x) => x !== f.text); else if (p[f.kind] === f.text) p[f.kind] = '';
+    p.facts = p.facts.filter((x) => x !== f); if (!p.facts.length) delete p.facts; save(); const ok = await freshen(p); refresh(p.id);
+    toast(ok || !p.draft ? '뺐어요.' : '상품 정보에서 뺐어요. 이미 쓴 글에 있으면 "새로 써 줘"라고 해 주세요.');
+  }
+  // 상품 정보가 바뀌면 앱이 쓴 초안은 바로 맞춰 고친다. 직접 고쳤거나 AI가 쓴 글, 복사한 글은 그대로 둔다
+  async function freshen(p) {
+    const d = p.draft; if (!d || p.status !== 'wait' || d.by !== 'app' || d.edited || p.approvedAt) return false;
+    await writeDraft(p, { keep: true, quiet: true }); return true;
+  }
+  function factBox(p) {
+    if (!p.facts) return aiOn() && p.status === 'wait' && !p.sample && h('button.link', { type: 'button', onclick: async () => { const ok = await findDetails(p, true); if (ok) { await freshen(p); refresh(p.id); } toast(ok ? '상세정보를 찾아 넣었어요.' + (p.draft && p.draft.by !== 'app' ? ' 글에는 "새로 써 줘"라고 하면 반영돼요.' : '') : '확인되는 상세정보를 찾지 못했어요.'); } }, '상세정보 찾아 넣기');
+    return h('details.facts', h('summary', '찾아 넣은 상세정보 ' + p.facts.length + '개'), h('ul', p.facts.map((f) => h('li', h('span.grow', f.text), h('a.link', { href: f.url, target: '_blank', rel: 'noopener noreferrer' }, '출처'), h('button.link', { type: 'button', 'aria-label': f.text + ' 빼기', onclick: () => dropFact(p, f) }, '빼기')))));
+  }
+
+  /* ================= 캡처만 주면 목록과 초안까지 ================= */
+  let intake = null;
+  async function takeShots(files) {
+    const imgs = files.filter((f) => /^image\//.test(f.type)).slice(0, 20); if (!imgs.length || intake || bulk) return;
+    clearCaps(); ui.tab = 'wait'; ui.open = null; intake = { n: imgs.length }; nav('queue'); render();
+    const setP = (v) => { const b = document.querySelector('#intake i'); if (b) b.style.width = Math.round(v * 100) + '%'; };
+    let r = null, why = '';
+    const cfg = aiReady();
+    if (cfg) { try { r = { items: [], singles: [], coming: 0, dead: 0 }; for (let i = 0; i < imgs.length; i += 5) { const x = await AI.readShots(cfg, await Promise.all(imgs.slice(i, i + 5).map(U.toAiImage))); r.items.push(...x.items); r.coming += x.coming; r.dead += x.dead; setP(Math.min(1, (i + 5) / imgs.length)); } } catch (e) { r = null; why = e.message + ' 기기 안에서 대신 읽었어요. '; } }
+    if (!r) { try { r = I.parseShots(...(await U.readTwice(imgs, setP))); } catch (e) { r = null; why = e.message || '캡처를 읽지 못했어요.'; } }
+    intake = null;
+    if (!r || !r.items.length) { // 목록이 아니면 예전처럼 읽은 내용을 확인하고 넣는다
+      const only = r && !r.items.length && (r.coming || r.dead);
+      if (only) { S.lastIn = Date.now(); save(); render(); toast('새로 넣을 상품이 없어요. 아직 오는 중이거나 취소한 상품만 있었어요.'); return; }
+      addCaps(imgs); ui.add = 'capture'; if (r && r.singles.length) { ui.caps.one = imgs.length === 1; ui.caps.forms = r.singles.map((x) => x.item); } nav('add');
+      toast(r ? '주문목록이 아닌 것 같아요. 읽은 내용을 확인하고 넣어 주세요.' : why); return;
     }
+    const a = addProducts(r.items), fresh = a.ids.map(find).filter((p) => p && p.status === 'wait' && !p.draft);
+    const msg = why + (a.added ? '새 상품 ' + a.added + '개를 넣었어요.' : '새로 넣을 상품이 없어요. 모두 이미 목록에 있어요.') + (r.singles.length ? ' 목록이 아닌 캡처 ' + r.singles.length + '장은 뺐어요.' : '');
+    render(); if (fresh.length && handsFree()) await runBulk(msg, true); else toast(msg);
+    if (fresh.length && route().name === 'queue' && !ui.open) { ui.open = fresh[0].id; render(); }
+  }
+  // 휴대폰의 공유 메뉴로 받은 캡처
+  async function takeShared() {
+    history.replaceState(history.state, '', '#queue'); if (!window.caches) return;
+    try {
+      const c = await caches.open('reviewmate-share'), keys = (await c.keys()).sort((a, b) => (a.url < b.url ? -1 : 1)), files = []; let text = '';
+      for (const k of keys) { const x = await c.match(k); if (/shared\/text$/.test(k.url)) text = await x.text(); else files.push(new File([await x.blob()], 'shot', { type: x.headers.get('Content-Type') })); }
+      await caches.delete('reviewmate-share');
+      if (files.length) { await takeShots(files); return; }
+      const items = I.parseText(text.replace(/https?:\/\/\S+/g, ' ')).items; if (items.length) { receive(items); return; }
+    } catch (e) { /* 아래 안내로 이어진다 */ }
+    ui.add = 'capture'; nav('add'); toast('공유한 내용을 받지 못했어요. 캡처를 여기에서 골라 주세요.');
+  }
+  const shotInput = () => h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: (e) => { const f = Array.from(e.target.files); e.target.value = ''; takeShots(f); } });
+  function intakeCard() {
+    if (intake) return h('div.card.stack', h('span', '캡처 ' + intake.n + '장에서 상품을 찾고 있어요'), h('div.bar', { id: 'intake' }, h('i')));
+    const days = S.lastIn ? Math.floor((Date.now() - S.lastIn) / 86400000) : -1; if (bulk || ui.tab !== 'wait' || (days >= 0 && days < 7)) return false;
+    const inp = shotInput();
+    return h('div.card.stack', inp, h('h2', days < 0 ? '주문목록 캡처만 올려 주세요' : '주문을 가져온 지 ' + days + '일 됐어요'),
+      h('p', '쿠팡 주문목록을 캡처해서 올리면 상품을 찾아 초안까지 써 둘게요.'),
+      h('div.row.wrap', h('button.btn.main', { type: 'button', onclick: () => inp.click() }, '주문목록 캡처 올리기'), h('a.btn', { href: ORDER_URL, target: '_blank', rel: 'noopener noreferrer' }, '쿠팡 주문목록 열기')));
+  }
+
+  let bulk = null;
+  // auto: 상품을 넣자마자 스스로 쓰는 경우. AI 요금이 한꺼번에 나가지 않게 한 번에 쓰는 수를 정해 둔다
+  async function runBulk(intro, auto) {
+    const ai = !!aiOn(), all = waiting().filter((p) => !p.draft), targets = auto === true && ai ? all.slice(0, AUTO_MAX) : all; if (!targets.length || bulk) return;
+    const avoid = new Set(); let failed = 0, found = 0, next = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
+    let lock = null; if (ai && navigator.wakeLock) try { lock = await navigator.wakeLock.request('screen'); } catch (e) { /* 화면이 꺼져도 다음에 이어서 쓴다 */ }
+    const one = async () => {
+      while (next < targets.length && !bulk.stop) {
+        const p = targets[next++];
+        if (await findDetails(p)) found++;
+        const r = await writeDraft(p, { avoid, quiet: true }); r.keys.forEach((k) => avoid.add(k)); if (r.failed) failed++;
+        bulk.i++; const b = document.querySelector('#bulkbar i'), t = $('bulktext'); if (b) b.style.width = (bulk.i / bulk.n) * 100 + '%'; if (t) t.textContent = bulk.i + ' / ' + bulk.n + ' 작성 중';
+        await new Promise((ok) => setTimeout(ok, 40));
+      }
+    };
+    await Promise.all(Array.from({ length: ai ? 3 : 1 }, one)); if (lock) lock.release().catch(() => {});
     const made = targets.filter((p) => p.draft), good = made.filter((p) => lengthOk(p.draft) && p.draft.body.endsWith(kb.CLOSING) && p.draft.titles.every((t) => ko.len(t) <= 30)).length;
     bulk = null; render();
-    toast((typeof intro === 'string' ? intro + ' ' : '') + '초안 ' + made.length + '건을 만들었어요.' + (good < made.length ? ' ' + (made.length - good) + '건은 분량을 확인해 주세요.' : '') + (failed ? ' AI 연결이 안 된 ' + failed + '건은 앱 엔진으로 썼어요.' : ''));
+    toast((typeof intro === 'string' ? intro + ' ' : '') + '초안 ' + made.length + '건을 만들었어요.' + (found ? ' ' + found + '건은 상세정보도 찾아 넣었어요.' : '') + (good < made.length ? ' ' + (made.length - good) + '건은 분량을 확인해 주세요.' : '') + (failed ? ' AI 연결이 안 된 ' + failed + '건은 앱 엔진으로 썼어요.' : ''));
   }
 
   /* ================= 승인, 등록, 보관 ================= */
@@ -332,13 +417,13 @@
     const list = queueList(ui.tab);
     const hasSample = S.products.some((p) => p.sample);
     return [
-      head('승인 대기함', h('span.badge.num', '승인 대기 ' + wait.length + '건')),
+      head('승인 대기함', h('span.badge.num', '승인 대기 ' + wait.length + '건')), intakeCard(),
       bulk ? h('div.card.stack', h('div.row.between', h('span', { id: 'bulktext' }, bulk.i + ' / ' + bulk.n + ' 작성 중'), h('button.link', { type: 'button', onclick: () => { bulk.stop = true; } }, '멈추기')), h('div.bar', { id: 'bulkbar' }, h('i', { style: 'width:' + (bulk.i / bulk.n) * 100 + '%' })))
-        : none.length > 0 && h('button.btn.main.full', { type: 'button', onclick: runBulk }, '미작성 상품 전체 일괄 초안 생성(' + E.rangeText(E.modeOf(S.settings)) + ')'),
+        : none.length > 0 && h('button.btn.main.full', { type: 'button', onclick: () => runBulk() }, '미작성 상품 전체 일괄 초안 생성(' + E.rangeText(E.modeOf(S.settings)) + ')'),
       h('div', { style: 'height:12px' }),
       tabs({ wait: '대기 ' + wait.length, done: '등록 완료 ' + by.done.length, skip: '건너뜀 ' + by.skip.length }, ui.tab, (k) => { ui.tab = k; ui.open = null; render(); }),
       ui.tab === 'wait' && !bulk && unrated().length > 1 && h('button.btn.soft.full', { type: 'button', style: 'margin-bottom:12px', onclick: happyPick }, '만족한 상품 한 번에 고르기'),
-      list.length ? h('div.list', list.map(queueItem)) : emptyQueue(),
+      list.length ? h('div.list', list.map(queueItem)) : !intake && emptyQueue(),
       hasSample && h('div.row.between', { style: 'margin-top:8px' }, h('span.sub', '샘플은 연습용 가상 상품이에요.'), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '샘플 상품을 지울까요?', text: '직접 추가한 상품은 그대로 남아요.', yes: '샘플 지우기' })) { S.products = S.products.filter((p) => !p.sample); S.history = S.history.filter((x) => !x.sample); save(); render(); } } }, '샘플 지우기')),
     ];
   }
@@ -379,7 +464,7 @@
       h('button.link', { type: 'button', onclick: () => sheet((close) => [h('h2', '이런 사진을 함께 올려 보세요'), photoList(p), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]) }, '사진 추천'));
     const skip = h('button.btn', { type: 'button', onclick: () => setStatus(p, 'skip', '건너뛴 상품으로 옮겼어요.') }, '건너뛰기');
     if (!p.draft) return h('div.gap', feelBox(p), h('div.acts', h('button.btn.main.full', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '초안 만들기'), skip), more);
-    return h('div.cols.wide2', draftEditor(p), h('div.gap', feelBox(p), requestBox(p), h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
+    return h('div.cols.wide2', h('div.stack', p.shot && !p.seen && h('div.row.between', h('p.sub', p.odd ? '읽기 어려운 글자가 있었어요. 상품명과 옵션을 확인해 주세요.' : '캡처에서 읽은 상품이에요. 상품명이 맞는지 봐 주세요.'), h('button.link', { type: 'button', style: 'flex:none', onclick: () => editProduct(p) }, '고치기')), draftEditor(p), factBox(p)), h('div.gap', feelBox(p), requestBox(p), h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
   }
   const approveBtn = (p) => h('button.btn.main.full', { type: 'button', onclick: () => approve(p) }, '승인 & 복사 (쿠팡 등록 이동)');
   async function removeProduct(p) {
@@ -407,7 +492,8 @@
     sheet((close) => [h('h2', '상품 정보 수정'), f.el, h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => {
       const v = f.read(); if (!v.name) { toast('상품명을 적어 주세요.'); return; }
       const path = p.path; Object.assign(p, v, { path }); save();
-      close(async () => { if (p.draft && p.status === 'wait') toast('저장했어요. 초안에는 다시 쓸 때 반영돼요.', { label: '다시 쓰기', run: async () => { await writeDraft(p); refresh(p.id); } }); else toast('저장했어요.'); render(); });
+      p.seen = true; delete p.odd; if (p.facts) { p.facts = p.facts.filter((x) => (x.kind === 'feature' ? p.features.includes(x.text) : p[x.kind] === x.text)); if (!p.facts.length) delete p.facts; } save();
+      close(async () => { if (await freshen(p)) toast('저장하고 초안에도 반영했어요.'); else if (p.draft && p.status === 'wait') toast('저장했어요. 초안에는 다시 쓸 때 반영돼요.', { label: '다시 쓰기', run: async () => { await writeDraft(p); refresh(p.id); } }); else toast('저장했어요.'); render(); });
     } }, '저장'), h('button.btn.full.warn', { type: 'button', onclick: () => close(() => removeProduct(p)) }, '이 상품 삭제'))]);
   }
 
@@ -416,8 +502,8 @@
     ui.incoming = []; ui.caps = null;
     const msg = [r.added && r.added + '개를 추가했어요.', r.merged && r.merged + '개는 이미 있어서 정보만 채웠어요.'].filter(Boolean).join(' ');
     if (ui.back === 'write' && r.ids.length) { ui.back = ''; S.wiz = r.ids[0]; save(); nav('write/2'); } else { ui.tab = 'wait'; ui.open = r.ids.length === 1 ? r.ids[0] : null; nav('queue'); }
-    // 상품을 넣으면 초안까지 이어서 쓴다. AI를 켜 두었으면 요금이 들 수 있어서 버튼을 누를 때만 쓴다.
-    if (location.hash === '#queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(msg); else toast(msg);
+    // 상품을 넣으면 초안까지 이어서 쓴다. AI를 켜 두었으면 자동 실행도 켜 둔 때만 이어 쓴다.
+    if (location.hash === '#queue' && handsFree() && waiting().some((p) => !p.draft)) runBulk(msg, true); else toast(msg);
   }
   const ADD = { coupang: '쿠팡에서 가져오기', capture: '캡처 이미지', paste: '붙여넣기·파일', manual: '직접 입력', sample: '샘플' };
   function screenAdd() {
@@ -437,7 +523,7 @@
   const ADDERS = {
     coupang() {
       const url = appUrl(), org = location.origin;
-      const phone = h('div.card.stack', h('h2', '휴대폰에서 가져오기'), h('p', '쿠팡 주문목록이나 상품 화면을 캡처해서 올리는 방법이 가장 쉬워요. 브라우저로 연 쿠팡 화면이라면 글자를 모두 선택해 복사한 뒤 붙여 넣어도 돼요.'),
+      const phone = h('div.card.stack', h('h2', '휴대폰에서 가져오기'), h('p', '쿠팡 주문목록을 캡처해서 올리는 방법이 가장 쉬워요. 안드로이드에 앱으로 설치했으면 캡처한 뒤 공유 버튼을 누르고 리뷰메이트를 고르면 돼요.'),
         h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'capture'; render(); } }, '캡처 올리기'), h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'paste'; render(); } }, '붙여넣기')));
       const touch = matchMedia('(max-width: 999px)').matches;
       return h('div.stack', touch && phone,
@@ -456,10 +542,13 @@
       const c = ui.caps, inp = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: (e) => { addCaps(Array.from(e.target.files)); } });
       const prog = h('i'), pt = h('span', '글자를 읽는 중이에요');
       if (c.forms) return capForms(c);
-      return h('div.stack', h('div.card.stack', inp,
-        h('p', '상품 화면이나 주문 화면을 여러 장 올리면 상품명, 옵션, 가격, 특징을 읽어 채워요.'),
+      const shots = shotInput();
+      return h('div.stack', !c.files.length && h('div.card.stack', shots, h('h2', '주문목록 캡처'), h('p', '쿠팡 주문목록이나 리뷰 작성 목록 캡처를 올리면 상품을 하나씩 나눠 넣고 초안까지 써 둬요. 이미 있는 상품과 아직 오는 중인 상품은 빼요.'),
+        h('button.btn.main.full', { type: 'button', onclick: () => shots.click() }, '주문목록 캡처 올리기')),
+        h('div.card.stack', inp, h('h2', '상품 화면 캡처'),
+        h('p', '상품 화면을 올리면 상품명, 옵션, 가격, 특징을 읽어 채워요. 넣기 전에 한 번 확인할 수 있어요.'),
         c.files.length > 0 && h('div.thumbs', c.urls.map((u, i) => h('img', { src: u, alt: '캡처 ' + (i + 1) }))),
-        h('button.btn' + (c.files.length ? '' : '.main') + '.full', { type: 'button', disabled: c.busy, onclick: () => inp.click() }, c.files.length ? '캡처 더 올리기' : '캡처 이미지 고르기'),
+        h('button.btn.full', { type: 'button', disabled: c.busy, onclick: () => inp.click() }, c.files.length ? '캡처 더 올리기' : '상품 화면 캡처 고르기'),
         c.files.length > 1 && seg({ one: '같은 상품 캡처', each: '상품마다 한 장씩' }, c.one ? 'one' : 'each', (k) => { c.one = k === 'one'; }, '캡처 묶는 방법'),
         c.files.length > 0 && (c.busy ? h('div.stack', { id: 'capbusy' }, pt, h('div.bar', prog)) : h('button.btn.main.full', { type: 'button', onclick: () => readCaps(c) }, c.files.length + '장에서 정보 읽기')),
         c.files.length > 0 && !c.busy && h('button.link', { type: 'button', onclick: () => { clearCaps(); render(); } }, '모두 빼기')),
@@ -653,6 +742,7 @@
       h('section.stack', h('h2', '새 초안의 기본 설정'), settingsForm(S.settings, (k, v) => { S.settings[k] = v; save(); })),
       h('section.stack', h('h2', '나에 대한 정보(선택)'), profileForm()),
       h('section.stack', h('h2', 'AI 연결(선택)'), aiForm()),
+      h('section.stack', h('h2', '주문 가져오기 알림'), alarmForm()),
       h('section.stack', h('h2', '백업과 옮기기'), h('div.card.stack', h('p', '내용은 이 기기의 브라우저에만 저장돼요. 다른 휴대폰이나 PC로 옮기려면 백업 파일을 만들어 그 기기에서 불러오세요. API 키는 백업에 들어가지 않아요.'), h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: backup }, '백업 파일 만들기'), h('button.btn.small', { type: 'button', onclick: () => file.click() }, '백업 불러오기')), file)),
       installEvt && h('div.card', h('button.btn.soft.full', { type: 'button', onclick: async () => { const e = installEvt; installEvt = null; e.prompt(); await e.userChoice; render(); } }, '홈 화면에 앱으로 추가')),
       h('div.row.between', h('span.sub', '리뷰메이트 ' + VERSION), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '모든 내용을 지울까요?', text: '상품, 초안, 히스토리, 양식과 저장한 API 키를 이 기기에서 지워요. 되돌릴 수 없어요.', yes: '모두 지우기', danger: true })) { localStorage.removeItem(AI_KEY); aiCfg = loadAi(); S = DEFAULTS(); S.seeded = true; save(); undo.clear(); nav('queue'); toast('모두 지웠어요.'); } } }, '모든 내용 지우기')))];
@@ -668,16 +758,37 @@
       group('물건을 고를 때 먼저 보는 것', kb.CARES, (k) => me.care.includes(k), (k) => { me.care = me.care.includes(k) ? me.care.filter((x) => x !== k) : me.care.concat(k); }),
       plain.length > 0 && h('button.btn.soft.full', { type: 'button', style: 'margin-top:20px', onclick: async () => { for (const p of plain) await writeDraft(p, { keep: true, quiet: true }); toast('초안 ' + plain.length + '건에 반영했어요. 직접 고친 글은 그대로 뒀어요.'); } }, '이미 쓴 초안 ' + plain.length + '건에도 반영'));
   }
+  /* 앱이 꺼져 있을 때는 스스로 알릴 수 없어서 휴대폰 캘린더에 매주 일정을 넣는다 */
+  const DAYS = { 1: '월', 2: '화', 3: '수', 4: '목', 5: '금', 6: '토', 0: '일' }, ICAL = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  function alarmPlan() {
+    const [hh, mm] = S.alarm.time.split(':').map(Number), d = new Date(); d.setHours(hh, mm, 0, 0); d.setDate(d.getDate() + ((S.alarm.day - d.getDay() + 7) % 7)); if (d <= new Date()) d.setDate(d.getDate() + 7);
+    const f = (x) => x.getFullYear() + String(x.getMonth() + 1).padStart(2, '0') + String(x.getDate()).padStart(2, '0') + 'T' + String(x.getHours()).padStart(2, '0') + String(x.getMinutes()).padStart(2, '0') + '00';
+    return { from: f(d), to: f(new Date(+d + 600000)), rule: 'FREQ=WEEKLY;BYDAY=' + ICAL[S.alarm.day], title: '쿠팡 주문목록 캡처해서 리뷰메이트로 공유', note: appUrl() };
+  }
+  function icsText(a) {
+    const safe = (t) => t.replace(/[\\;,]/g, '\\$&');
+    return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//ReviewMate//KO', 'BEGIN:VEVENT', 'UID:weekly-order-check@reviewmate', 'DTSTAMP:' + new Date().toISOString().replace(/[-:]|\.\d+/g, ''), 'DTSTART:' + a.from, 'DTEND:' + a.to, 'RRULE:' + a.rule, 'SUMMARY:' + safe(a.title), 'DESCRIPTION:' + safe(a.note), 'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + safe(a.title), 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n');
+  }
+  function alarmForm() {
+    const google = () => { const a = alarmPlan(); return 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent(a.title) + '&dates=' + a.from + '/' + a.to + '&recur=' + encodeURIComponent('RRULE:' + a.rule) + '&details=' + encodeURIComponent(a.note) + '&ctz=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone); };
+    const link = h('a.btn', { href: google(), target: '_blank', rel: 'noopener noreferrer' }, '구글 캘린더에 넣기'), set = (k, v) => { S.alarm[k] = v; save(); link.href = google(); };
+    return h('div.card.stack', h('p', '매주 정한 시간에 휴대폰 캘린더가 알려 줘요. 알림을 보고 쿠팡 주문목록을 캡처해 공유하면 나머지는 앱이 이어서 해요.'),
+      seg(DAYS, String(S.alarm.day), (k) => set('day', +k), '알림 요일'),
+      h('label.f', h('span', '시간'), h('input', { type: 'time', value: S.alarm.time, onchange: (e) => { if (/^\d{2}:\d{2}$/.test(e.target.value)) set('time', e.target.value); } })),
+      h('div.row.wrap', link, h('button.btn', { type: 'button', onclick: () => { const u = URL.createObjectURL(new Blob([icsText(alarmPlan())], { type: 'text/calendar' })), a = h('a', { href: u, download: '리뷰메이트_주간알림.ics' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000); toast('일정 파일을 만들었어요. 파일을 열어 캘린더에 저장해 주세요.'); } }, '일정 파일로 받기')));
+  }
   function aiForm() {
     const P = AI.PROVIDERS, pv = aiCfg.provider, info = P[pv], dl = h('datalist', { id: 'models' });
     const key = h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: info.keyHint, value: aiCfg.keys[pv] || '', oninput: (e) => { aiCfg.keys[pv] = e.target.value.trim(); if (!aiCfg.keys[pv]) { aiCfg.on = false; sw.checked = false; } saveAi(); sw.disabled = !aiCfg.keys[pv]; } });
     const model = h('input', { type: 'text', list: 'models', autocomplete: 'off', spellcheck: 'false', placeholder: info.model, value: aiCfg.models[pv] || '', oninput: (e) => { aiCfg.models[pv] = e.target.value.trim(); saveAi(); } });
     const sw = h('input', { type: 'checkbox', role: 'switch', checked: aiCfg.on && !!aiReady(), disabled: !aiReady(), onchange: (e) => { aiCfg.on = e.target.checked; saveAi(); } });
     const lm = h('button.btn.small', { type: 'button', onclick: async () => { const c = aiReady(); if (!c) { toast('API 키를 먼저 넣어 주세요.'); return; } lm.disabled = true; try { const l = await AI.listModels(c); dl.replaceChildren(...l.map((m) => h('option', { value: m }))); toast('모델 ' + l.length + '개를 불러왔어요. 모델 칸을 눌러 고르세요.'); model.focus(); } catch (e) { toast(e.message); } lm.disabled = false; } }, '모델 목록 불러오기');
-    return h('div.card', h('p', { style: 'margin-bottom:16px' }, '키가 없어도 모든 기능을 쓸 수 있어요. 키를 넣으면 AI가 초안과 재작성을 맡고 캡처도 더 정확하게 읽어요.'),
+    return h('div.card', h('p', { style: 'margin-bottom:16px' }, '키가 없어도 상품 넣기와 초안 쓰기는 자동으로 돼요. 키를 넣으면 AI가 캡처를 더 정확하게 읽고, 상품 상세정보를 웹에서 찾아 넣고, 초안까지 써요.'),
       seg(Object.fromEntries(Object.keys(P).map((k) => [k, P[k].name])), pv, (k) => { aiCfg.provider = k; saveAi(); render(); }, 'AI 회사'), h('div', { style: 'height:16px' }),
       h('label.f', h('span', info.name + ' API 키'), key), h('label.f', h('span', '모델(비워 두면 ' + info.model + ')'), model), dl, h('div', { style: 'margin-top:12px' }, lm),
       h('label.switch', { style: 'margin-top:8px' }, h('span', '초안을 AI로 쓰기'), sw),
+      h('label.switch', h('span', '상품을 넣으면 바로 AI로 처리하기'), h('input', { type: 'checkbox', role: 'switch', checked: aiCfg.auto, onchange: (e) => { aiCfg.auto = e.target.checked; saveAi(); } })),
+      h('p.sub', { style: 'margin-bottom:8px' }, '켜 두면 상품을 넣을 때마다 상세정보 찾기와 초안 쓰기에 요금이 들어요. 한 번에 ' + AUTO_MAX + '개까지만 자동으로 해요.'),
       h('p.sub', '키는 이 브라우저에만 저장되고, 상품 정보와 경험은 ' + info.name + '로 바로 전송돼요. 사용 요금은 키 주인에게 청구돼요.'));
   }
   function backup() {
@@ -705,7 +816,7 @@
       leaving = Date.now(); history.pushState({ top: 1 }, ''); toast('뒤로 가기를 한 번 더 누르면 앱이 닫혀요.');
     }
   });
-  window.addEventListener('hashchange', () => { if (!U.sheetOpen()) render(); });
+  window.addEventListener('hashchange', () => { if (location.hash === '#shared') takeShared(); else if (!U.sheetOpen()) render(); });
   document.addEventListener('pointerdown', () => { if (!base) { base = true; if (history.length <= 2 || matchMedia('(display-mode: standalone)').matches) { history.replaceState({ base: 1 }, ''); history.pushState({ top: 1 }, ''); } } }, { capture: true });
   window.addEventListener('storage', (e) => { if (e.key === KEY && !ui.edit.size) { S = load(); if (!/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName)) render(); } if (e.key === AI_KEY) aiCfg = loadAi(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && returning) { const p = find(returning); returning = null; if (p && p.status === 'wait' && !U.sheetOpen()) setTimeout(() => afterApprove(p), 300); } });
@@ -714,7 +825,8 @@
   if (!S.seeded) { S.seeded = true; if (!S.products.length) addSamples(); save(); }
   const renewed = renewOld(), news = renewed ? '초안 ' + renewed + '건을 새 문장으로 바꿨어요.' : '';
   render();
-  if (route().name === 'queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(news); // 열자마자 검토할 수 있게
+  if (location.hash === '#shared') takeShared();
+  else if (route().name === 'queue' && handsFree() && waiting().some((p) => !p.draft)) runBulk(news, true); // 열자마자 검토할 수 있게
   else if (news) toast(news);
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
