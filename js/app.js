@@ -3,7 +3,7 @@
   'use strict';
   const { engine: E, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -39,15 +39,20 @@
   const waiting = () => S.products.filter((p) => p.status === 'wait');
   const settingsOf = (p) => Object.assign({}, S.settings, p.settings);
 
-  function sameProduct(a, b) {
-    const id = (u) => ((String(u || '').match(/products\/(\d+)/) || [])[1] || '');
-    if (id(a.url) && id(a.url) === id(b.url)) return !a.option || !b.option || a.option === b.option;
-    return a.name === b.name && (a.option || '') === (b.option || '');
+  // 주문목록과 상품 페이지는 옵션을 다르게 적는다("1개, 600g"와 "600g × 1개"). 그래서 쿠팡 번호로 먼저 맞춘다.
+  function findSame(p) {
+    const num = (u, re) => ((String(u || '').match(re) || [])[1] || ''), pid = (x) => num(x.url, /products\/(\d+)/), vid = (x) => num(x.url, /vendorItemId=(\d+)/);
+    const clash = (x) => !!(vid(x) && vid(p) && vid(x) !== vid(p)); // 색상처럼 정말 다른 옵션
+    const mine = S.products.filter((x) => !x.sample), same = pid(p) ? mine.filter((x) => pid(x) === pid(p)) : [];
+    return same.find((x) => vid(x) && vid(x) === vid(p))
+      || same.find((x) => (x.option && x.option === p.option) || (!clash(x) && (!x.option || !p.option)))
+      || (same.length === 1 && !clash(same[0]) && !(same[0].orderDate && p.orderDate) ? same[0] : null)
+      || mine.find((x) => !(pid(x) && pid(p)) && x.name === p.name && (x.option || '') === (p.option || ''));
   }
   function addProducts(list) {
     let added = 0, merged = 0; const ids = [];
     list.forEach((raw) => {
-      const p = I.normalize(raw), old = S.products.find((x) => !x.sample && sameProduct(x, p));
+      const p = I.normalize(raw), old = findSame(p);
       if (old) {
         ['brand', 'type', 'option', 'color', 'volume', 'price', 'origin', 'usage', 'orderDate', 'url', 'path'].forEach((k) => { if (!old[k] && p[k]) old[k] = p[k]; });
         if (p.features.length > (old.features || []).length) old.features = p.features;
@@ -426,10 +431,14 @@
 
   /* 쿠팡 화면의 추출기와 주고받기 */
   function hello() { if (window.opener) { try { window.opener.postMessage({ type: 'reviewmate:ready' }, '*'); } catch (e) { /* 연결이 끊긴 창 */ } } }
+  let got = { key: '', at: 0 }; // 같은 전송이 두 번 와도 한 번만 받는다
   window.addEventListener('message', (e) => {
     const ok = /^https:\/\/([a-z0-9-]+\.)*coupang\.com$/.test(e.origin) || (e.origin === location.origin && /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && e.source !== window);
     if (!ok || !e.data || e.data.type !== 'reviewmate:items' || !Array.isArray(e.data.items)) return;
-    if (receive(e.data.items) && e.source) e.source.postMessage({ type: 'reviewmate:done' }, e.origin);
+    const key = String(e.data.id || JSON.stringify(e.data.items)), again = key === got.key && (e.data.id || Date.now() - got.at < 10000);
+    if (!again && !receive(e.data.items)) return;
+    got = { key, at: Date.now() };
+    if (e.source) e.source.postMessage({ type: 'reviewmate:done', id: e.data.id }, e.origin);
   });
 
   /* ================= 6단계 작성 ================= */

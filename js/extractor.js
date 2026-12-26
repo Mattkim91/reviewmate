@@ -158,10 +158,14 @@
       if (!/^https?:/.test(APP_URL)) return;
       var w = window.open(APP_URL + '#add', 'reviewmate');
       if (!w) { msg.textContent = '새 창이 막혔어요. 복사는 됐으니 리뷰메이트에 붙여 넣어 주세요.'; return; }
+      // 번호를 붙여 두 번 도착해도 앱이 한 번만 받게 한다. 앱이 이미 열려 있어 준비 신호가 없으면 먼저 보낸다.
+      var id = Date.now() + '-' + Math.random().toString(36).slice(2), tries = 0;
+      var post = function () { w.postMessage({ type: 'reviewmate:items', items: items, id: id }, APP_ORIGIN); };
+      var timer = setInterval(function () { if (w.closed || ++tries > 10) clearInterval(timer); else post(); }, 1500);
       window.addEventListener('message', function on(e) {
         if (e.origin !== APP_ORIGIN || !e.data) return;
-        if (e.data.type === 'reviewmate:ready') w.postMessage({ type: 'reviewmate:items', items: items }, APP_ORIGIN);
-        if (e.data.type === 'reviewmate:done') { window.removeEventListener('message', on); msg.textContent = '리뷰메이트로 보냈어요.'; }
+        if (e.data.type === 'reviewmate:ready') post();
+        if (e.data.type === 'reviewmate:done' && (!e.data.id || e.data.id === id)) { clearInterval(timer); window.removeEventListener('message', on); msg.textContent = '리뷰메이트로 보냈어요.'; }
       });
     }
     async function readDetails() {
