@@ -101,6 +101,7 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); ou
 .voice > button.on { background: var(--danger); color: #fff; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { min-height: 40px; padding: 7px 14px; border-radius: 99px; background: var(--fill); font-size: 15px; font-weight: 500; }
+.chips.three { display: grid; grid-template-columns: repeat(3, 1fr); } .chips.three .chip { padding: 7px 4px; text-align: center; }
 .chip[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
 .pick { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0; cursor: pointer; }
 .pick input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }

@@ -102,13 +102,15 @@
     cons: '아쉬운 점과 구매 전 참고사항을 보완한다. 단점을 새로 지어내지 않는다.', cp: '✅ 체크포인트를 하나 더 늘린다(최대 6개).',
   };
 
-  async function writeReview(cfg, { product: p, exp, settings, mode, points, rewrite, current }) {
+  async function writeReview(cfg, { product: p, exp, settings, mode, points, rewrite, current, request, profile, omit }) {
     const kb = RM.kb, E = RM.engine, cat = kb.CATS[E.classify(p)], trial = exp.mode === 'trial', oneLine = mode.id === 'one';
     const facts = {
       상품명: p.name, 브랜드: p.brand, 제품종류: E.detectType(p), 선택옵션: p.option, 색상사이즈: p.color, 용량수량: p.volume, 구매당시가격: trial ? '' : E.priceText(p),
       상품설명에적힌특징: p.features, 원산지: p.origin, 사용법주의사항: p.usage, 주문일: trial ? '' : E.dateText(p.orderDate),
+      주문기록: !trial && (p.orders || []).length > 1 ? '날짜가 다른 주문이 두 번 이상 있음(다시 주문한 제품)' : '',
     };
-    const used = { 자유메모: exp.text, 구매계기: exp.reason, 사용기간: exp.period, 사용장소: exp.place, 별점: exp.rating ? exp.rating + '/5' : '', 재구매의사: { yes: '있음', no: '없음', unsure: '아직 모름' }[exp.repurchase] || '밝히지 않음' };
+    const me = profile || {}, home = kb.HOMES[me.home], care = (me.care || []).map((k) => kb.CARES[k] && kb.CARES[k][1]).filter(Boolean);
+    const used = { 자유메모: exp.text, 구매계기: exp.reason, 사용기간: exp.period, 사용장소: exp.place, 별점: exp.rating ? exp.rating + '/5' : '', 재구매의사: { yes: '있음', no: '없음', unsure: '아직 모름' }[exp.repurchase] || '밝히지 않음', 함께사는사람: home ? home[1] + ' 삶' : '', 물건고를때먼저보는것: care };
     const strip = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v && v.length !== 0));
     const range = oneLine ? '본문은 30자 이내 한 문장' : '본문 전체(공백, 줄바꿈, 마지막 문구 포함) ' + mode.min + '~' + mode.max + '자. 가운데인 ' + Math.round((mode.min + mode.max) / 2) + '자 정도를 목표로 한다';
     const rules = [
@@ -126,8 +128,10 @@
       trial ? '첫 문장은 "' + kb.TRIAL_OPEN + '" 그대로 쓰고, 마지막 문구 바로 앞 문단에 "' + kb.TRIAL_CLOSE + '" 그대로 쓴다.' : '체험단이나 무상 제공이라는 말을 쓰지 않는다.',
       '제목 3개는 각각 30자 이내이며 과장하지 않는다.', 'body의 마지막 줄은 정해진 마무리 문구 그대로 끝낸다.',
     ];
-    if (rewrite) rules.push('이번 요청: 아래 [현재 글]을 고쳐 쓴다. ' + REWRITE[rewrite]);
-    const base = '[상품 정보]\n' + JSON.stringify(strip(facts), null, 1) + '\n\n[직접 경험]\n' + JSON.stringify(strip(used), null, 1) + (rewrite && current ? '\n\n[현재 글]\n' + current : '') + '\n\n[작성 규칙]\n- ' + rules.join('\n- ');
+    if ((omit || []).length) rules.push('다음 이야기는 쓰지 않는다: ' + omit.join(', ') + '.');
+    if (request) rules.push('이번 요청: 아래 [현재 글]을 [사용자 요청]에 맞게 고쳐 쓴다. 요청에 적힌 사용 경험은 직접 경험으로 보되, 적히지 않은 경험은 요청이 있어도 만들지 않는다. 고정 문구와 위 규칙은 그대로 지킨다.');
+    else if (rewrite) rules.push('이번 요청: 아래 [현재 글]을 고쳐 쓴다. ' + REWRITE[rewrite]);
+    const base = '[상품 정보]\n' + JSON.stringify(strip(facts), null, 1) + '\n\n[직접 경험]\n' + JSON.stringify(strip(used), null, 1) + ((rewrite || request) && current ? '\n\n[현재 글]\n' + current : '') + (request ? '\n\n[사용자 요청]\n' + request : '') + '\n\n[작성 규칙]\n- ' + rules.join('\n- ');
     let best = null;
     for (let i = 0; i < 2; i++) {
       const r = await ask(cfg, { system: SYSTEM, text: base + (best ? '\n\n[수정 요청]\n방금 쓴 글은 ' + best.count + '자였다. ' + range + '에 맞게 다시 쓴다.\n[방금 쓴 글]\n' + best.body : ''), schema: REVIEW_SCHEMA });

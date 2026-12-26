@@ -27,35 +27,44 @@
       return i > 3 ? { name: t.slice(0, i), option: t.slice(i + 1).trim() } : { name: t, option: '' };
     }
     function vid(u) { var m = String(u || '').match(/vendorItemId=(\d+)/); return m ? m[1] : ''; }
+    function core(t) { return clean(t).replace(/,?\s*\d+개 주문$/, ''); } // 주문 수량은 옵션 비교에서 뺀다
     function add(o, isPage) {
       o.name = clean(o.name); if (o.name.length < 3) return;
       if (!o.option) { var s = splitName(o.name); if (s.option) { o.name = s.name; o.option = s.option; } }
-      var id = pid(o.url) || o.productId || '';
-      var hit = null;
-      // 상품 페이지는 옵션 표기가 달라서 상품 번호로 찾고, 같은 상품이 여럿이면 옵션 번호까지 맞춘다
-      if (isPage && id) { var same = items.filter(function (x) { return pid(x.url) === id; }); hit = same.filter(function (x) { return vid(x.url) && vid(x.url) === vid(o.url); })[0] || same[0] || null; }
-      else items.forEach(function (x) { if (id ? pid(x.url) === id && (!o.option || !x.option || x.option === o.option) : x.name === o.name && (!o.option || x.option === o.option)) hit = hit || x; });
+      var id = pid(o.url) || o.productId || '', v = vid(o.url);
+      // 옵션 번호가 같으면 같은 상품이다. 번호가 없을 때만 상품 번호와 이름, 옵션으로 찾는다.
+      var hit = v ? items.filter(function (x) { return vid(x.url) === v; })[0] || null : null;
+      if (!hit && isPage && id) hit = items.filter(function (x) { return pid(x.url) === id && !(v && vid(x.url)); })[0] || null;
+      else if (!hit) items.forEach(function (x) {
+        if (v && vid(x.url)) return;
+        if (id && pid(x.url) ? pid(x.url) === id && (!o.option || !x.option || core(x.option) === core(o.option)) : x.name === o.name && (!o.option || core(x.option) === core(o.option))) hit = hit || x;
+      });
+      if (hit && pid(o.url) && !pid(hit.url)) hit.url = o.url;
       if (!hit) { hit = { name: o.name }; items.push(hit); }
-      Object.keys(o).forEach(function (k) { var v = o[k]; if (v == null || v === '' || (Array.isArray(v) && !v.length)) return; if (!hit[k] || (Array.isArray(v) && v.length > (hit[k] || []).length)) hit[k] = v; });
+      var days = (hit.orders || []).concat(o.orders || []).filter(function (d, i, a) { return d && a.indexOf(d) === i; });
+      if (days.length) hit.orders = days;
+      Object.keys(o).forEach(function (k) { var v = o[k]; if (k === 'orders' || v == null || v === '' || (Array.isArray(v) && !v.length)) return; if (!hit[k] || (Array.isArray(v) && v.length > (hit[k] || []).length)) hit[k] = v; });
     }
 
     /* 1) 화면에 함께 실려 온 자료(JSON)에서 찾기 */
-    function walk(o, ctx, depth) {
+    function walk(o, ctx, depth, sure) {
       if (!o || typeof o !== 'object' || depth > 14) return;
-      if (Array.isArray(o)) { o.forEach(function (x) { walk(x, ctx, depth + 1); }); return; }
-      var date = ymd(o.orderedAt || o.orderDate || o.orderedDate || o.paidAt) || ctx;
+      if (Array.isArray(o)) { o.forEach(function (x) { walk(x, ctx, depth + 1, sure); }); return; }
+      if (o.allCanceled === true) return;
+      var date = ymd(o.orderedAt || o.orderDate || o.orderedDate || o.paidAt) || ctx, ordered = ymd(o.orderedAt || o.orderedDate) || sure || ''; // ordered: 결제일이 아닌 주문일
       var name = o.productName || o.vendorItemPackageName || o.vendorItemName || o.itemName;
       if (typeof name === 'string' && name.length > 3 && (o.productId || o.vendorItemId || o.unitPrice || o.quantity)) {
         var full = clean(o.vendorItemName || o.itemName || ''), base = clean(o.productName || name), opt = '';
         if (full && full !== base) opt = full.indexOf(base) === 0 ? full.slice(base.length).replace(/^[,\s]+/, '') : full.length < 60 ? full : '';
-        var q = +o.quantity || 0;
-        add({
-          name: base, option: opt + (q > 1 ? (opt ? ', ' : '') + q + '개 주문' : ''), orderDate: date,
+        var q = +o.quantity || 0, gone = (+o.cancelQuantity || 0) + (+o.returnReceiptQuantity || 0);
+        // 다른 페이지의 자료가 남아 있을 수 있어서, 지금 화면에 보이고 취소되지 않은 상품만 담는다
+        if (!(q && gone >= q) && shown(base) && !dead[o.vendorItemId]) add({
+          name: base, option: opt + (q > 1 ? (opt ? ', ' : '') + q + '개 주문' : ''), orderDate: date, orders: [ordered],
           price: String(o.discountedUnitPrice || o.combinedUnitPrice || o.unitPrice || o.salePrice || '').replace(/[^\d]/g, ''),
           url: o.productId ? 'https://www.coupang.com/vp/products/' + o.productId + (o.vendorItemId ? '?vendorItemId=' + o.vendorItemId : '') : '',
         });
       }
-      Object.keys(o).forEach(function (k) { if (o[k] && typeof o[k] === 'object') walk(o[k], date, depth + 1); });
+      Object.keys(o).forEach(function (k) { if (o[k] && typeof o[k] === 'object' && !/cancel|receipt/i.test(k)) walk(o[k], date, depth + 1, ordered); });
     }
 
     /* 2) 화면 글자에서 찾기 */
@@ -63,24 +72,45 @@
     function lines(el) { return (el.innerText || el.textContent || '').split('\n').map(clean).filter(Boolean); }
     function best(ls) { var b = ''; ls.forEach(function (l) { if (!NOISE.test(l) && !won(l) && letters(l) > letters(b) && l.length < 200) b = l; }); return b; }
     function letters(s) { return (s.match(/[가-힣A-Za-z]/g) || []).length; }
-    function dateNear(el) { for (var n = el, i = 0; n && i < 9; n = n.parentElement, i++) { var m = (n.innerText || n.textContent || '').match(/20\d{2}\s*[.\-\/]\s*\d{1,2}\s*[.\-\/]\s*\d{1,2}/); if (m) return ymd(m[0]); } return ''; }
+    function dateNear(el) { for (var n = el, i = 0; n && i < 18; n = n.parentElement, i++) { var m = (n.innerText || n.textContent || '').match(i < 9 ? /20\d{2}\s*[.\-\/]\s*\d{1,2}\s*[.\-\/]\s*\d{1,2}(?!\d|\.?\s*(배송|도착|출고))/ : /20\d{2}\s*[.\-\/]\s*\d{1,2}\s*[.\-\/]\s*\d{1,2}\s*주문/); if (m) return ymd(m[0]); } return ''; }
+    /* "2026. 12. 8 주문"처럼 주문일이라고 적힌 날짜만. 여러 주문이 한 묶음에 보이면 어느 것인지 알 수 없어 넘긴다 */
+    function orderedOn(el) {
+      for (var n = el, i = 0; n && i < 18; n = n.parentElement, i++) { var m = (n.innerText || n.textContent || '').match(/20\d{2}\s*[.\-\/]\s*\d{1,2}\s*[.\-\/]\s*\d{1,2}\.?\s*주문/g); if (m) return m.length === 1 ? ymd(m[0]) : ''; }
+      return '';
+    }
     function box(el, need) { for (var n = el, i = 0; n && i < 7; n = n.parentElement, i++) { var t = n.innerText || n.textContent || ''; if (need(n, t) && t.length < 700) return n; } return null; }
+    /* 취소·반품 묶음은 "취소완료"처럼 상태로 시작한다 */
+    function canceled(el) {
+      for (var n = el, i = 0; n && i < 11; n = n.parentElement, i++) {
+        var t = clean(n.innerText || n.textContent).slice(0, 12);
+        if (/^(취소|반품|환불|회수)\s*(완료|접수|요청|진행|처리)/.test(t)) return true;
+        if (/^(배송\s*(완료|중|준비|지시)|상품\s*준비|결제\s*완료|주문\s*접수|구매\s*확정|교환\s*(완료|접수|진행))/.test(t)) return false;
+      }
+      return false;
+    }
+    var LINKS = 'a[href*="/vp/products/"], a[href*="productId="], a[href*="vendorItemId="]';
+    function links() { return Array.prototype.filter.call(document.querySelectorAll(LINKS), function (a) { return !a.closest('#reviewmate-panel') && !a.closest('header, footer, nav, aside'); }); }
+    var dead = {}, squash = function (s) { return String(s || '').replace(/\s+/g, ''); }, pageText = squash(document.body.innerText || document.body.textContent);
+    function shown(name) { return pageText.indexOf(squash(name).slice(0, 16)) >= 0; }
     function scanLinks() {
-      document.querySelectorAll('a[href*="/vp/products/"], a[href*="productId="]').forEach(function (a) {
-        if (a.closest('#reviewmate-panel') || a.closest('header, footer, nav, aside')) return;
-        var img = a.querySelector('img'), nm = best(lines(a)) || (img && clean(img.alt)) || '';
-        if (nm.length < 4) return;
-        var b = box(a, function (n, t) { return won(t); });
-        add({ name: nm, url: a.href, price: b ? won(b.innerText || b.textContent) : '', orderDate: dateNear(a) });
+      var all = links(), withText = all.filter(function (a) { return best(lines(a)); });
+      // 이름이 적힌 링크를 먼저 읽고, 그림뿐인 링크는 아직 못 찾은 상품일 때만 그림 설명으로 읽는다
+      withText.concat(all.filter(function (a) { return withText.indexOf(a) < 0; })).forEach(function (a, i) {
+        var v = vid(a.href), img = a.querySelector('img'), nm = i < withText.length ? best(lines(a)) : (img && clean(img.alt)) || '';
+        if (nm.length < 4 || (i >= withText.length && v && items.some(function (x) { return vid(x.url) === v; })) || canceled(a)) return;
+        var b = box(a, function (n, t) { return /\d\s*원/.test(t); }), bt = b ? clean(b.innerText || b.textContent) : '', q = +((bt.match(/원\s*[·•]?\s*(\d+)\s*개/) || [])[1] || 0);
+        var s = splitName(nm); if (q > 1) s.option += (s.option ? ', ' : '') + q + '개 주문';
+        add({ name: s.name, option: s.option, url: pid(a.href) ? a.href : v ? 'https://mc.coupang.com/ssr/sdp/link?vendorItemId=' + v : a.href, price: won(bt), orderDate: dateNear(a), orders: [orderedOn(a)] });
       });
     }
     function scanReview() {
       document.querySelectorAll('a, button').forEach(function (b) {
-        if (!/리뷰\s*(작성|쓰기|남기기)/.test(clean(b.textContent)) || b.closest('#reviewmate-panel')) return;
+        if (!/리뷰\s*(작성|쓰기|남기기)/.test(clean(b.textContent)) || b.closest('#reviewmate-panel') || canceled(b)) return;
         var c = box(b, function (n, t) { return best(t.split('\n').map(clean)).length > 5; });
         if (!c) return;
-        var id = pid(c.outerHTML);
-        add({ name: best(lines(c)), url: id ? 'https://www.coupang.com/vp/products/' + id : '', orderDate: dateNear(c), price: '' });
+        var li = b.closest('li'), html = (li && li.contains(c) ? li : c).outerHTML, num = function (re) { return (html.match(re) || [])[1] || ''; };
+        var id = num(/[-"'\s]product_?id["'\s:=]+(\d{5,})/i) || pid(html), v = num(/[-"'\s]vendor_?item_?id["'\s:=]+(\d{5,})/i);
+        add({ name: best(lines(c)), url: id ? 'https://www.coupang.com/vp/products/' + id + (v ? '?vendorItemId=' + v : '') : '', orderDate: dateNear(c), price: '' });
       });
     }
 
@@ -93,10 +123,10 @@
       var h1 = doc.querySelector('h1');
       o.name = clean((ld && ld.name) || (h1 && h1.textContent) || '');
       if (!o.name) return null;
-      if (ld && ld.offers) o.price = String(ld.offers.price || '').replace(/[^\d]/g, '');
+      // 상품 페이지의 가격은 지금 판매가라서 담지 않는다. 구매 당시 가격은 주문목록에서만 받는다.
       if (ld && ld.brand) o.brand = clean(ld.brand.name || ld.brand);
       o.path = crumbs.join(' > ');
-      var pairs = [], skip = /(상세페이지 참조|상세설명 참조|해당사항 없음|상품번호|품질보증|소비자상담|A\/S|배송|인증|크기$|제조년월|제조연월|소비기한|유통기한|고객|문의|상품가|판매자|\d원)/;
+      var pairs = [], skip = /(참조|해당사항 없음|상품번호|품목|제품명|품질보증|소비자상담|A\/S|배송|인증|크기$|제조년월|제조연월|소비기한|유통기한|고객|문의|상품가|판매자|\d원)/;
       var lis = doc.querySelectorAll('.product-description li');
       Array.prototype.forEach.call(lis.length ? lis : doc.querySelectorAll('li'), function (li) {
         var t = clean(li.textContent), m = t.match(/^([^:]{1,18}):\s*(.{1,80})$/);
@@ -107,7 +137,7 @@
         for (var i = 0; i + 1 < c.length; i += 2) if (c[i].length < 30 && c[i + 1].length < 120) pairs.push([c[i], c[i + 1]]);
       });
       // "개별 포장 여부: Y" → 개별 포장, "맛: 고소한 맛" → 고소한 맛
-      var yes = /^(Y|예|있음|O)$/i;
+      var yes = /^(Y|예|있음|O)$/i, unit = /\d\s*(ml|l|g|kg|mg|리터|그램|정|매|cm|mm)/i;
       var ft = function (k, v) { k = k.replace(/\s*여부$/, ''); return yes.test(v) || v.split(' ').every(function (w) { return k.indexOf(w) >= 0; }) ? k : v.indexOf(k) >= 0 ? v : k + ' ' + v; };
       var seen = {};
       pairs.forEach(function (p) {
@@ -115,7 +145,7 @@
         if (yes.test(v)) { if (o.features.length < 8) o.features.push(ft(k, v)); }
         else if (/(원산지|제조국)/.test(k)) o.origin = o.origin || v;
         else if (/(색상|컬러|사이즈|치수)/.test(k)) o.color = o.color ? o.color + ' / ' + v : v;
-        else if (/(중량|용량|수량|개수|입수)/.test(k)) o.volume = o.volume || v;
+        else if (/(중량|용량|수량|개수|입수)/.test(k)) o.volume = !o.volume || (unit.test(v) && !unit.test(o.volume)) ? v : o.volume;
         else if (/(주의|사용법|사용방법|섭취|보관|취급)/.test(k)) o.usage = o.usage ? o.usage : (/(보관)/.test(k) ? '보관: ' : '') + v;
         else if (/브랜드/.test(k)) o.brand = o.brand || v;
         else if (o.features.length < 8 && v.length < 60) o.features.push(ft(k, v));
@@ -127,8 +157,10 @@
     var isDetail = /\/vp\/products\/\d+/.test(location.pathname) || document.querySelector('[data-reviewmate-detail]');
     if (isDetail) { var d0 = detail(document, location.href); if (d0) add(d0, true); }
     else {
+      var alive = {}; links().forEach(function (a) { var v = vid(a.href); if (v) { if (canceled(a)) dead[v] = 1; else alive[v] = 1; } });
+      Object.keys(alive).forEach(function (v) { delete dead[v]; });
       document.querySelectorAll('script#__NEXT_DATA__, script[type="application/json"]').forEach(function (s) { try { walk(JSON.parse(s.textContent), '', 0); } catch (e) { /* 건너뜀 */ } });
-      scanReview(); scanLinks();
+      scanLinks(); scanReview();
     }
     save();
     function save() { try { sessionStorage.setItem(STORE, JSON.stringify(items)); } catch (e) { /* 저장 못 해도 계속 */ } }

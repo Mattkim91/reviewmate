@@ -65,7 +65,7 @@
   }
   const PATH_CAT = [
     ['supplement', /(건강식품|영양제|비타민|건강기능)/], ['books', /(도서|유아동도서|학습|교재|음반)/], ['kids', /(출산|유아동(?!도서)|완구|유아|아동)/],
-    ['beauty', /(뷰티|화장품|스킨케어|메이크업|헤어)/], ['fashion', /(패션|의류|신발|잡화|속옷)/], ['electronics', /(가전|디지털|컴퓨터|휴대폰)/],
+    ['beauty', /(뷰티|화장품|스킨케어|메이크업|헤어)/], ['fashion', /(패션|의류(?! ?(관리|건조))|신발|잡화|속옷)/], ['electronics', /(가전|디지털|컴퓨터|휴대폰)/],
     ['food', /(식품|신선|과일|정육|음료)/], ['living', /(생활용품|주방|홈인테리어|청소|욕실|세제|반려|문구|자동차)/],
   ];
   function classify(p) {
@@ -88,11 +88,11 @@
     });
     return best;
   }
-  const FRESH = /(토마토|귤|감귤|한라봉|사과|딸기|포도|머스캣|바나나|블루베리|망고|키위|참외|수박|복숭아|고구마|감자|양파|당근|양배추|상추|버섯|나물|계란|달걀|삼겹|목살|한우|돼지고기|소고기|연어|고등어|새우|오징어|두부|채소|과일)/;
+  const FRESH = /(메추리알|오이(?!비누)|시금치|호박|대파|깻잎|부추|브로콜리|파프리카|옥수수|아보카도|나주배|신고배|햇배|꿀배|토마토|귤|감귤|한라봉|사과|딸기|포도|머스캣|바나나|블루베리|망고|키위|참외|수박|복숭아|고구마|감자|양파|당근|양배추|상추|버섯|나물|계란|달걀|삼겹|목살|한우|돼지고기|소고기|연어|고등어|새우|오징어|두부|채소|과일)/;
 
   /* 문장 앞 태그별 적용 품목 */
   const SHOES = /(운동화|슬리퍼|샌들|구두|부츠|장화|양말|스타킹|신발|스니커즈)/, ACC = /(모자|비니|장갑|목도리|머플러|벨트|가방|백팩|크로스백|에코백|지갑|우산)/;
-  const CONS = /(기저귀|물티슈|로션|분유|이유식|세제|유연제|휴지|화장지|키친타월|청소포|봉투|지퍼백|위생장갑|랩|호일|탈취|방향제|디퓨저|제습제|비누|핸드워시|표백|과탄산|칫솔|수세미|행주|모래|클레이|색연필|세정제|클리너|제거제)/;
+  const CONS = /(기저귀|물티슈|로션|분유|이유식|세제|유연제|휴지|화장지|키친타월|청소포|봉투|지퍼백|위생장갑|랩|호일|탈취|방향제|디퓨저|제습제|비누|핸드워시|표백|과탄산|칫솔|수세미|행주|모래|클레이|색연필|세정제|클리너|제거제|치약|핫팩|방지제)/;
   const AGENT = /(세제|유연제|표백|과탄산|세정제|클리너|제거제|비누|핸드워시)/;
   const GADGET = /(이어폰|헤드폰|스피커|배터리|충전|케이블|멀티탭|마우스|키보드|모니터|노트북|태블릿|워치|거치대|허브|메모리|외장|웹캠|프린터|공유기)/;
   const KIDBOOK = /(그림책|동화|전집|사운드북|팝업|스티커|색칠|워크북|학습지|한글|파닉스|유아|초등|어린이|아기|낱말|플래시|교구|아동)/;
@@ -119,6 +119,7 @@
     const list = ko.sentences(exp && exp.text).map((s) => {
       const pol = ko.polarity(s);
       let kind = pol > 0 ? 'pos' : pol < 0 ? 'neg' : 'neutral';
+      if (kb.OVERALL.includes(s.replace(/\.$/, ''))) return { s, pol, kind: 'overall', crit: null };
       if (/(려고|위해|때문에|필요해서|필요하|떨어져서|떨어지|다 써서|추천|선물|교체|바꾸)/.test(s) && /(구매|샀|주문|골랐|찾다|찾던|선택|신청)/.test(s)) kind = 'reason';
       else if (pol === 0 && /(째|주|달|개월|년|동안|매일|날마다|며칠|처음)/.test(s) && /(쓰|써|사용|먹|입|읽|바르|보고|구매|챙겨)/.test(s)) kind = 'context';
       return { s, pol, kind, crit: matchCrit(cat, s) };
@@ -134,6 +135,10 @@
   const quote = (f) => '"' + clean(f).replace(/["“”]/g, '') + '"';
   const listJoin = (a) => a.map(quote).join(', ');
 
+  /* 빼 달라고 한 이야기: 정해진 주제와 그때 함께 빠지는 낱말, 또는 'w:낱말' */
+  const OMIT_WORDS = { price: ['가격'], option: ['옵션'], label: ['원산지', '주의사항'], care: [], home: [], date: [], again: [], feat: [] };
+  const wordRe = (w) => (len(w) > 1 ? new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) : new RegExp('(^|[\\s"(,·])' + w + '(?=$|[\\s.,·")]|이|은|을|도|의|과|만|에)'));
+
   function generate(input) {
     const p = input.product, exp = input.exp || {}, settings = input.settings || {}, mods = Object.assign({}, input.mods);
     const catId = classify(p), cat = kb.CATS[catId], C = kb.COMMON;
@@ -141,7 +146,9 @@
     const tone = mods.tone || settings.tone || 'friendly';
     const mode = modeOf(Object.assign({}, settings, mods.length ? { length: mods.length } : null));
     const r = rng(hash((p.id || p.name) + '|' + (input.seed || 0)));
-    const avoid = input.avoid || new Set();
+    const avoid = input.avoid || new Set(), keep = new Map([...(input.keep || [])].map((k, i) => [k, i])), profile = input.profile || {};
+    const omit = mods.omit || [], off = (id) => omit.includes(id);
+    const cutRe = omit.flatMap((x) => (x.startsWith('w:') ? [x.slice(2)] : OMIT_WORDS[x] || [])).map(wordRe), cut = (t) => cutRe.some((re) => re.test(t));
     const about = clean([p.name, p.type].join(' '));
     const S = shortName(p), rawType = detectType(p), T = rawType || '이런 제품';
     const notes = [], usedKeys = new Set(), usedText = new Set();
@@ -154,17 +161,21 @@
       let raw = t;
       const tag = raw.match(/^([A-Z]+):/);
       if (tag) { if (!allow(tag[1], about)) return null; raw = raw.slice(tag[0].length); }
-      return { k: t, t: fill(raw, extra) };
+      const o = { k: t, t: fill(raw, extra) };
+      return cut(o.t) ? null : o;
     };
     const U = (s) => ({ k: null, t: s, user: true });
     const pool = (arr, extra) => {
       const a = shuffle(arr.map((t) => S_(t, extra)).filter(Boolean), r);
-      return a.filter((x) => !avoid.has(x.k)).concat(a.filter((x) => avoid.has(x.k)));
+      // 고쳐 쓸 때는 쓰던 문장을 먼저 써서 이미 읽은 글이 덜 바뀌게 한다
+      const rank = (x) => (keep.has(x.k) ? keep.get(x.k) - 1e4 : avoid.has(x.k) ? 2 : 1);
+      return a.map((x, i) => [x, i]).sort((x, y) => rank(x[0]) - rank(y[0]) || x[1] - y[1]).map((x) => x[0]);
     };
-    const one = (arr, extra) => pool(arr, extra)[0];
+    const one = (arr, extra) => pool(arr, extra)[0] || { k: arr[0], t: fill(arr[0], extra) };
+    const usedTips = (c) => { const k = c.tips.filter((t) => keep.has(t)).map((t) => keep.get(t)); return k.length ? Math.min(...k) - 1e4 : c.tips.filter((t) => avoid.has(t)).length; };
 
     /* 경험 */
-    const { list: E, removed } = analyzeExp(exp, catId);
+    const { list: all, removed } = analyzeExp(exp, catId), E = all.filter((e) => e.kind !== 'overall'), overall = all.find((e) => e.kind === 'overall');
     if (removed.length) notes.push('건강 효능으로 읽힐 수 있는 문장 ' + removed.length + '개는 뺐어요.');
     if (trial) E.forEach((e) => { e.s = e.s.replace(/(려고|위해|위해서|필요해서|떨어져서|다 써서|싶어서) 구매했어요\.$/, '$1 써 보게 됐어요.'); });
     const pos = E.filter((e) => e.kind === 'pos' || e.kind === 'neutral');
@@ -175,7 +186,7 @@
       const rs = ko.polite(exp.reason).text;
       reasons.unshift({ s: (trial ? rs.replace(/ 구매했어요$/, ' 써 보게 됐어요') : rs) + '.', kind: 'reason' });
     }
-    const expYes = E.length > 0;
+    const expYes = all.length > 0;
 
     /* 체크포인트 재료 */
     const formalHead = (h) => h;
@@ -196,7 +207,7 @@
     points.sort((a, b) => (b.good ? 1 : 0) - (a.good ? 1 : 0));
     if (mods.pros && points.length && points[0].good) points[0].head = '가장 먼저 꼽고 싶은 장점: ' + points[0].name;
 
-    const feats = (p.features || []).map(clean).filter(Boolean).filter((f) => !(catId === 'supplement' && kb.MEDICAL.test(f)) && !kb.HYPE.test(f)).slice(0, 8);
+    const feats = (p.features || []).map(clean).filter(Boolean).filter((f) => !(catId === 'supplement' && kb.MEDICAL.test(f)) && !kb.HYPE.test(f) && !off('feat') && !cut(f)).slice(0, 8);
     const facts = [];
     if (feats.length) {
       const base = [S_(one(C.featLead).k, { F: '' })];
@@ -207,25 +218,25 @@
       facts.push({ type: 'feat', name: '상품 특징', head: one(C.featHead).t, headKey: 1, base: mode.max > 350 ? base.concat(unv) : base, more: more.concat(pool(C.featTip)) });
     }
     const optBits = [];
-    if (clean(p.option)) optBits.push({ k: null, t: trial ? '제공받은 옵션은 ' + quote(p.option) + '예요.' : '제가 고른 옵션은 ' + quote(p.option) + '예요.' });
+    if (clean(p.option) && !off('option')) optBits.push({ k: null, t: trial ? '제공받은 옵션은 ' + quote(p.option) + '예요.' : '제가 고른 옵션은 ' + quote(p.option) + '예요.' });
     const bare = (x) => clean(x).replace(/[\s,/·]/g, '');
-    if (clean(p.color) && !bare(p.option).includes(bare(p.color))) optBits.push({ k: null, t: '색상과 사이즈는 ' + quote(p.color) + '로 표기돼 있어요.' });
-    if (clean(p.volume) && !/^1\s?(개|벌|세트|통|켤레|권)$/.test(clean(p.volume)) && !bare(p.option).includes(bare(p.volume))) optBits.push({ k: null, t: '용량과 수량은 ' + quote(p.volume) + '로 표기돼 있어요.' });
-    const price = !trial && priceText(p);
+    if (clean(p.color) && !off('option') && !bare(p.option).includes(bare(p.color))) optBits.push({ k: null, t: '색상과 사이즈는 ' + quote(p.color) + '로 표기돼 있어요.' });
+    if (clean(p.volume) && !off('option') && !/^1\s?(개|벌|세트|통|켤레|권)$/.test(clean(p.volume)) && !bare(p.option).includes(bare(p.volume))) optBits.push({ k: null, t: '용량과 수량은 ' + quote(p.volume) + '로 표기돼 있어요.' });
+    const price = !trial && !off('price') && priceText(p);
     if (price) optBits.push({ k: null, t: '구매 당시 가격은 ' + price + '이었어요.' });
     optBits.forEach((b) => { b.t = fixQuoteJosa(b.t); });
     if (optBits.length) facts.push({ type: 'opt', name: '옵션·구성', head: one(trial ? C.optHeadTrial : C.optHead).t, base: optBits, more: (price ? pool(C.priceTip).slice(0, 1) : []).concat(pool(C.optTip)) });
     const lab = [];
-    if (clean(p.origin)) lab.push({ k: null, t: '원산지(제조국)는 ' + josa(clean(p.origin), '으로') + ' 표기돼 있어요.' });
-    if (clean(p.usage)) lab.push({ k: null, t: fixQuoteJosa('사용법과 주의사항에는 ' + quote(p.usage) + '라고 안내돼 있어요.') });
+    if (clean(p.origin) && !off('label')) lab.push({ k: null, t: '원산지(제조국)는 ' + josa(clean(p.origin), '으로') + ' 표기돼 있어요.' });
+    if (clean(p.usage) && !off('label')) lab.push({ k: null, t: fixQuoteJosa('사용법과 주의사항에는 ' + quote(p.usage) + '라고 안내돼 있어요.') });
     if (lab.length) facts.push({ type: 'label', name: '표기 사항', head: one(C.labelHead).t, base: lab, more: pool(C.labelTip) });
 
     const negCrit = new Set(neg.map((e) => e.crit && e.crit.id).filter(Boolean));
-    const guide = shuffle(cat.crit.filter((c) => !byCrit.has(c.id) && !negCrit.has(c.id) && allow(c.only, about) && pool(c.tips).length >= 2), r)
-      .sort((a, b) => a.tips.filter((t) => avoid.has(t)).length - b.tips.filter((t) => avoid.has(t)).length)
+    const guide = shuffle(cat.crit.filter((c) => !byCrit.has(c.id) && !negCrit.has(c.id) && !cut(c.check) && !cut(c.name) && allow(c.only, about) && pool(c.tips).length >= 2), r)
+      .sort((a, b) => usedTips(a) - usedTips(b))
       .map((c) => { const tips = pool(c.tips); return { type: 'guide', crit: c.id, name: c.name, head: c.check, base: tips.slice(0, 1), more: tips.slice(1) }; });
 
-    shuffle(C.guides, r).sort((a, b) => a.tips.filter((t) => avoid.has(t)).length - b.tips.filter((t) => avoid.has(t)).length)
+    shuffle(C.guides, r).filter((c) => !cut(c.check) && pool(c.tips).length).sort((a, b) => usedTips(a) - usedTips(b))
       .forEach((c) => { const tips = pool(c.tips); guide.push({ type: 'guide', crit: c.id, name: c.name, head: c.check, base: tips.slice(0, 1), more: tips.slice(1) }); });
 
     const factFirst = mods.specific || mods.pro || tone === 'careful';
@@ -244,16 +255,24 @@
     const verb = catId === 'fashion' ? (GROUPS.H(about) ? '신고' : GROUPS.A(about) ? '쓰고' : '입고') : cat.verb;
     const tried = catId === 'fashion' && !GROUPS.W(about) ? (GROUPS.H(about) ? '신어 본' : '써 본') : cat.tried;
     const intro1 = [], intro2 = [], introMore = [];
-    if (trial) intro1.push({ k: null, t: kb.TRIAL_OPEN, fixed: true }); else intro1.push(one(C.openBuy));
+    const times = trial || off('again') ? 0 : (p.orders || []).length; // 날짜가 다른 주문 수
+    if (trial) intro1.push({ k: null, t: kb.TRIAL_OPEN, fixed: true });
+    else if (times > 1 && mode.max <= 350) intro1.push({ k: null, t: josa(S, '은') + ' 다시 주문한 제품이에요.' });
+    else intro1.push(one(C.openBuy));
     const needs = pool(cat.need);
     reasons.slice(0, 3).forEach((e) => intro1.push(U(e.s)));
     if (!reasons.length && mode.max > 350) intro1.push(needs.shift());
-    const dt = dateText(p.orderDate);
+    const dt = off('date') ? '' : dateText(times > 1 ? p.orders[p.orders.length - 1] : p.orderDate);
     const situ = [];
-    if (dt && !trial && mode.max > 350) situ.push({ k: null, t: dt + '에 주문한 제품이에요.' });
+    if (times > 1 && mode.max > 350) situ.push(one(times > 2 ? C.againMany : C.again));
+    if (dt && !trial && mode.max > 350) situ.push({ k: null, t: times > 1 ? '가장 최근에는 ' + dt + '에 주문했어요.' : dt + '에 주문한 제품이에요.' });
     if (clean(exp.period)) situ.push({ k: null, t: '사용한 기간은 ' + clean(exp.period).replace(/(정도|동안)$/, '').trim() + ' 정도예요.' });
     if (clean(exp.place)) situ.push({ k: null, t: '주로 ' + clean(exp.place).replace(/(에서|에)$/, '') + '에서 ' + verb + ' 있어요.' });
     context.forEach((e) => situ.push(U(e.s)));
+    const self = [], care = off('care') ? [] : (profile.care || []).map((k) => kb.CARES[k]).filter((c) => c && c[2][catId] !== undefined && allow(c[2][catId], about) && !cut(c[1])).slice(0, 2).map((c) => c[1]);
+    if (kb.HOMES[profile.home] && !off('home') && (catId === 'food' || catId === 'living' || (catId === 'kids' && profile.home === 'kid'))) self.push(one(C.homeLine, { H: kb.HOMES[profile.home][1] }));
+    if (care.length) self.push(one(C.careLine, { C: care.length > 1 ? josa(care[0], '과') + ' ' + care[1] : care[0] }));
+    if (mode.max > 700) situ.push(...self); else introMore.push(...self);
     intro2.push(...situ);
     if (mode.max > 700) intro2.push(one(expYes ? C.splitExp : C.splitNoExp)); else introMore.push(one(expYes ? C.splitExp : C.splitNoExp));
     introMore.push(...needs);
@@ -269,9 +288,10 @@
       cons.more = [one(C.consTail)].concat(tips.slice(0, 2), before);
     } else {
       cons.head = one(C.beforeHead).t;
-      cons.base = [before[0]];
-      cons.more = (expYes ? pool(C.noCons).slice(0, 1) : []).concat(before.slice(1));
-      if (expYes && mode.max > 700) { cons.base = [cons.more.shift(), before[0]]; }
+      cons.base = before.slice(0, 1);
+      const fine = expYes && !(overall && overall.pol < 0);
+      cons.more = (fine ? pool(C.noCons).slice(0, 1) : []).concat(before.slice(1));
+      if (fine && cons.more.length && mode.max > 700) { cons.base = [cons.more.shift(), before[0]].filter(Boolean); }
     }
     if (mods.cons) { const k = Math.min(3, cons.more.length); cons.base = cons.base.concat(cons.more.splice(0, k)); }
 
@@ -285,7 +305,9 @@
     const overlap = goodNames.some((x) => badNames.includes(x));
     if (goodNames.length && badNames.length && !overlap) sum.base.push({ k: null, t: '정리하면 만족스러웠던 부분은 ' + was(andJoin(goodNames)) + '고, 아쉬웠던 부분은 ' + was(andJoin(badNames)) + '어요.' });
     else if (goodNames.length) sum.base.push({ k: null, t: '정리하면 ' + S + '에서 만족스러웠던 부분은 ' + was(andJoin(goodNames)) + '어요.' });
+    else if (overall) sum.base.push(U('정리하면 ' + josa(S, '은') + ' ' + overall.s));
     else sum.base.push(one(C.sumNoExp));
+    if (overall && goodNames.length) sum.base.push(U(overall.s));
     if (+exp.rating >= 1) sum.base.push({ k: null, t: +exp.rating === 5 ? '별점은 다섯 개를 모두 줬어요.' : '별점은 다섯 개 중 ' + ['', '한', '두', '세', '네'][+exp.rating] + ' 개를 줬어요.' });
     const rep = { yes: '다음에도 다시 구매할 생각이 있어요.', no: '재구매는 하지 않을 것 같아요.', unsure: '재구매는 조금 더 써 보고 정하려고 해요.' }[exp.repurchase];
     if (rep) sum.base.push({ k: null, t: trial && exp.repurchase === 'yes' ? '필요할 때 직접 구매해서 쓸 생각도 있어요.' : trial && exp.repurchase === 'no' ? '직접 구매까지는 하지 않을 것 같아요.' : rep });
@@ -409,14 +431,16 @@
           if (len(tt + ', ' + line) <= 30) a.push(tt + ', ' + line);
         });
         if (!mods.plain && g1[0]) a.push(s12 + ', ' + josa(g1[0], '이') + ' 만족스러웠어요');
+        if (overall && len(tt + ', ' + overall.s) <= 31) a.push(tt + ', ' + overall.s.replace(/\.$/, ''));
         if (g1.length && badNames.length) a.push(tt + ' 좋았던 점과 아쉬운 점');
         a.push(s12 + ' 직접 ' + tried + ' 후기', tt + ' ' + tried + ' 뒤 정리한 후기', s12 + ' 솔직 후기');
       } else {
         const cs = shuffle(cat.crit, r).slice(0, 2).map((c) => c.name.split('·')[0]);
         a.push(tt + ' 구매 전 확인할 점', s12 + ' 옵션과 특징 정리', tt + ' 고를 때 볼 ' + cs[0] + ', ' + cs[1], s12 + ' 상품 정보 정리');
       }
+      if (times > 1) a.splice(expYes ? 1 : 0, 0, tt + ' 다시 주문한 후기');
       if (trial) a.unshift(tt + ' 체험단 ' + (expYes ? '사용 후기' : '제품 정리'));
-      const okT = [...new Set(a.map(clean))].filter((t) => len(t) <= 30 && len(t) >= 5 && !kb.HYPE.test(t));
+      const okT = [...new Set(a.map(clean))].filter((t) => len(t) <= 30 && len(t) >= 5 && !kb.HYPE.test(t) && !cut(t));
       const top = okT.slice(0, expYes ? 2 : 1), others = shuffle(okT.slice(top.length), r);
       const res = top.concat(others).slice(0, 3);
       const spare = ['구매 전에 참고할 점 정리', '상품 정보와 확인할 점', '꼼꼼히 정리한 후기'];
@@ -481,14 +505,14 @@
     const items = [];
     const add = (id, label, max, ratio, note) => items.push({ id, label, max, got: Math.round(max * Math.max(0, Math.min(1, ratio)) * 10) / 10, ok: ratio >= 0.95, note });
 
-    const blob = clean([p.name, p.brand, p.type, p.option, p.color, p.volume, p.price, priceText(p), (p.features || []).join(' '), p.origin, p.usage, p.orderDate, dateText(p.orderDate), exp.text, exp.period, exp.place, exp.reason, exp.rating].join(' ')).replace(/(\d),(?=\d{3})/g, '$1');
+    const blob = clean([p.name, p.brand, p.type, p.option, p.color, p.volume, p.price, priceText(p), (p.features || []).join(' '), p.origin, p.usage, p.orderDate, dateText(p.orderDate), (p.orders || []).join(' '), exp.text, exp.period, exp.place, exp.reason, exp.rating].join(' ')).replace(/(\d),(?=\d{3})/g, '$1');
     const known = new Set((blob.match(/\d+(?:\.\d+)?/g) || []).map(Number));
     const odd = [...new Set((core.replace(/(\d),(?=\d{3})/g, '$1').match(/\d+(?:\.\d+)?/g) || []).filter((x) => !known.has(Number(x))))];
     add('fact', '사실성', 12, odd.length ? Math.max(0, 0.6 - odd.length * 0.2) : 1, odd.length ? '입력한 정보에 없는 숫자가 있어요: ' + odd.slice(0, 4).join(', ') : '본문의 숫자가 모두 입력한 정보와 맞아요.');
 
     const es = ko.sentences(exp.text);
     const hit = es.filter((s) => { const w = (s.match(/[가-힣A-Za-z0-9]{2,}/g) || []).map((x) => x.slice(0, 2)); return w.length && w.filter((x) => core.includes(x)).length / w.length >= 0.6; }).length;
-    add('exp', '실제 경험 반영', 12, es.length ? hit / Math.min(es.length, oneLine ? 1 : es.length) : 0, es.length ? '입력한 경험 ' + es.length + '개 중 ' + hit + '개가 들어 있어요.' : '직접 써 본 내용이 아직 없어요. 한 줄만 더해도 점수가 올라가요.');
+    add('exp', '실제 경험 반영', 12, es.length ? hit / Math.min(es.length, oneLine ? 1 : es.length) : 0, es.length ? '입력한 경험 ' + es.length + '개 중 ' + hit + '개가 들어 있어요.' : '직접 써 본 내용이 아직 없어요. 맞는 말을 하나만 눌러도 점수가 올라가요.');
 
     const politeN = sents.filter((s) => /(요|니다|죠|까)(?:\([^)]*\))?[.!?~♡)"”]*$/.test(s)).length;
     add('tone', '자연스러운 존댓말', 8, sents.length ? politeN / sents.length + 0.05 : 0, politeN === sents.length ? '문장 끝이 모두 존댓말이에요.' : '존댓말로 끝나지 않는 문장이 ' + (sents.length - politeN) + '개 있어요.');
@@ -543,5 +567,20 @@
     return [b.replace(/\n{3,}/g, '\n\n'), trial ? kb.TRIAL_CLOSE : null, kb.CLOSING].filter(Boolean).join('\n\n');
   }
 
-  RM.engine = { MODES, TONES, REWRITES, modeOf, rangeText, classify, detectType, shortName, analyzeExp, hasExp, generate, applyRewrite, evaluate, enforce, priceText, dateText, clean, similar, splitSent };
+  /* ---------- 직접 고친 글은 새로 쓰지 않고 그 자리에서 넣고 뺀다 ---------- */
+  const tidyText = (b) => b.replace(/[ \t]{2,}/g, ' ').replace(/ +\n/g, '\n').replace(/\n +/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  function takeOut(body, s) {
+    const plain = clean(s).replace(/\.$/, '');
+    let b = body; [plain, ko.formal(plain)].forEach((x) => { b = b.split(x + '.').join('').split('\n' + x + '\n').join('\n'); });
+    return tidyText(b);
+  }
+  function putIn(body, s, formal) {
+    const line = clean(s).replace(/\.$/, ''), t = (formal ? ko.formal(line) : line) + '.';
+    if (body.includes(t)) return body;
+    const parts = body.split('\n\n'), i = parts.findIndex((x) => x.startsWith('✅')), at = i > 0 ? i - 1 : 0;
+    if (parts[at] === kb.CLOSING || i === 0) parts.splice(0, 0, t); else parts[at] += ' ' + t;
+    return parts.join('\n\n');
+  }
+
+  RM.engine = { ORDER, takeOut, putIn, wordRe, MODES, TONES, REWRITES, modeOf, rangeText, classify, detectType, shortName, analyzeExp, hasExp, generate, applyRewrite, evaluate, enforce, priceText, dateText, clean, similar, splitSent };
 })(typeof window !== 'undefined' ? window : globalThis);

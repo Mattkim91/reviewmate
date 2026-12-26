@@ -27,6 +27,7 @@
     const p = {
       name: cut(o.name || o.productName || o.title, 200), brand: cut(o.brand, 60), type: cut(o.type, 40), option: cut(o.option, 160), color: cut(o.color, 80), volume: cut(o.volume, 80),
       price: String(o.price == null ? '' : o.price).replace(/[^\d]/g, '').slice(0, 9), features: feats.map((f) => cut(f, 80)).filter((f) => f.length > 1).slice(0, 8), origin: cut(o.origin, 80), usage: cut(o.usage, 160),
+      orders: [...new Set((Array.isArray(o.orders) ? o.orders : []).map(toDate).filter(Boolean))].sort().slice(-30), // 주문일이 확실한 주문만
       orderDate: toDate(o.orderDate || o.date), url: safeUrl(o.url), path: cut(o.path, 160),
     };
     if (!p.option) { const m = p.name.match(/^(.{4,}?),\s+(.+)$/); if (m) { p.name = m[1]; p.option = m[2]; } }
@@ -121,12 +122,12 @@
     const ordered = ls.filter((l) => priceIn(l) && /원\s*[·ㆍ∙,/x×]?\s*\d+\s*개/.test(l)).length;
     // 주문목록 복사: 날짜 → 상품명 → "12,900 원 · 1 개"가 반복
     if (ordered >= 1 || (priced >= 1 && ls.some((l) => /20\d{2}\s*\.\s*\d{1,2}\s*\.\s*\d{1,2}\s*주문/.test(l)))) {
-      const items = []; let date = '', last = '';
+      const items = []; let date = '', last = '', sure = false;
       ls.forEach((l) => {
         const d = toDate(l);
-        if (d && l.length < 30) { date = d; last = ''; return; }
+        if (d && l.length < 30) { date = d; last = ''; sure = /주문/.test(l); return; }
         const pr = priceIn(l);
-        if (pr && l.length < 40) { if (last) { const q = l.match(/(\d+)\s*개/); const p = normalize({ name: last, price: pr, orderDate: date }); if (q && +q[1] > 1) p.option = (p.option ? p.option + ', ' : '') + q[1] + '개 주문'; items.push(p); last = ''; } return; }
+        if (pr && l.length < 40) { if (last) { const q = l.match(/(\d+)\s*개/); const p = normalize({ name: last, price: pr, orderDate: date, orders: sure ? [date] : [] }); if (q && +q[1] > 1) p.option = (p.option ? p.option + ', ' : '') + q[1] + '개 주문'; items.push(p); last = ''; } return; }
         if (!NOISE.test(l) && l.length >= 5 && (l.match(/[가-힣A-Za-z]/g) || []).length >= 4) last = l;
       });
       if (items.length) return { items, how: '주문목록' };
@@ -138,7 +139,7 @@
 
   function mergeProducts(list) {
     const o = { features: [] };
-    list.forEach((p) => { Object.keys(p).forEach((k) => { if (k === 'features') { p.features.forEach((f) => { if (!o.features.includes(f) && o.features.length < 8) o.features.push(f); }); } else if (p[k] && (!o[k] || (k === 'name' && p[k].length > o[k].length && o[k].length < 8))) o[k] = p[k]; }); });
+    list.forEach((p) => { Object.keys(p).forEach((k) => { if (k === 'orders') return; if (k === 'features') { p.features.forEach((f) => { if (!o.features.includes(f) && o.features.length < 8) o.features.push(f); }); } else if (p[k] && (!o[k] || (k === 'name' && p[k].length > o[k].length && o[k].length < 8))) o[k] = p[k]; }); });
     return normalize(o);
   }
 

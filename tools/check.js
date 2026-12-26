@@ -1,9 +1,11 @@
-/* 자동 검증: node tools/check.js
+/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~4를 붙인다: node tools/check.js 4)
    1) 샘플 6건을 앱과 같은 방식으로 일괄 생성해 필수 규칙을 확인
-   2) 분량 7종, 말투 3종, 재작성 8종, 품목 48종을 섞어 같은 규칙을 넓게 확인 */
+   2) 분량 7종, 말투 3종, 재작성 8종, 품목 48종을 섞어 같은 규칙을 넓게 확인
+   3) 말투 변환과 경험 문장  4) 말로 한 요청, 눌러 넣는 경험, 내 정보와 다시 주문한 기록 */
 const path = require('path');
-['korean', 'kb', 'engine', 'samples'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
-const { engine: E, kb, ko, samples } = globalThis.RM;
+['korean', 'kb', 'engine', 'request', 'samples'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
+const { engine: E, request: Q, kb, ko, samples } = globalThis.RM;
+const only = process.argv[2] || '', part = (n) => !only || only === String(n);
 let bad = 0, total = 0;
 const fail = (where, what) => { bad++; if (bad <= 40) console.log('  실패 [' + where + '] ' + what); };
 
@@ -36,6 +38,7 @@ function rules(where, p, exp, settings, o, opt) {
   return n;
 }
 
+if (part(1)) {
 console.log('1. 샘플 6건 일괄 초안(상세 리뷰 1,200~1,500자)');
 const avoid = new Set();
 samples.forEach((s, i) => {
@@ -48,12 +51,12 @@ samples.forEach((s, i) => {
   console.log('  ' + (bad === before ? '통과' : '실패') + '  ' + kb.CATS[o.category].name + ' · ' + n + '자 · 제목 ' + o.titles.map((t) => ko.len(t)).join('/') + '자 · ✅ ' + o.points + '개 · ✅ 비율 ' + Math.round(o.ratio * 100) + '% · 자체 점수 ' + q.score);
 });
 
-console.log('2. 넓은 조합 검증');
+}
 const NAMES = {
-  food: ['제주 노지 감귤 5kg', '찹쌀 누룽지 과자 개별포장, 1개, 600g', '냉동 왕만두 1.4kg 2개', '콜롬비아 원두 커피 1kg', '무항생제 계란 30구', '크림치즈 200g'],
+  food: ['제주 노지 감귤 5kg', '찹쌀 누룽지 과자 개별포장, 1개, 600g', '냉동 왕만두 1.4kg 2개', '콜롬비아 원두 커피 1kg', '무항생제 계란 30구', '크림치즈 200g', '깐 메추리알 500g', '다다기 백오이 5개', '아삭한 신고 배 5kg', '플레인 요구르트 20개입', '시금치 300g'],
   kids: ['아기 기저귀 팬티형 4단계, 120매', '유아 자석블록 100피스', '신생아 젖병 260ml 2개', '어린이 킥보드', '유아 식판 3종 세트', '아기 로션 200ml'],
-  living: ['캡슐세제 100개입', '3겹 화장지 30롤', '투명 리빙박스 50L 3개', '코팅 프라이팬 28cm', '섬유유연제 리필 2L 4개', '호텔 수건 10장'],
-  electronics: ['블루투스 이어폰 노이즈캔슬링', '무선 청소기 BLDC', '보조배터리 10000mAh', '초음파 가습기 4L', '기계식 키보드 87키', '에어프라이어 5L'],
+  living: ['캡슐세제 100개입', '3겹 화장지 30롤', '투명 리빙박스 50L 3개', '코팅 프라이팬 28cm', '섬유유연제 리필 2L 4개', '호텔 수건 10장', '민트 치약 120g 3개', '손난로 핫팩 20매', '샤워기 거치대 무타공', '의류관리기 시트 40매'],
+  electronics: ['블루투스 이어폰 노이즈캔슬링', '무선 청소기 BLDC', '보조배터리 10000mAh', '초음파 가습기 4L', '기계식 키보드 87키', '에어프라이어 5L', '의류관리기 3벌용'],
   fashion: ['남성 와이드 슬랙스 블랙 XL', '여성 발열내의 세트 M', '러닝화 운동화 화이트 265', '캔버스 에코백', '수면 양말 5켤레', '경량 패딩 조끼'],
   beauty: ['수분크림 100ml', '약산성 샴푸 1000ml', '선크림 SPF50+ 50ml 2개', '벨벳 립스틱 로즈', '클렌징폼 150ml', '향수 오드퍼퓸 50ml'],
   supplement: ['비타민D 2000IU 180정', '프로바이오틱스 유산균 60포', '루테인 지아잔틴 90캡슐', '홍삼정 스틱 30포', '마그네슘 120정', '어린이 종합비타민 젤리'],
@@ -66,6 +69,8 @@ const EXPS = [
   { text: '배송 빠름, 포장 꼼꼼함\n품질은 좋은데 가격이 조금 비싸요', reason: '선물용으로', period: '한 달', place: '집에서', rating: 4, repurchase: 'unsure' },
   { text: '3주째 매일 쓰고 있어요. 냄새가 없어서 좋았어요. 튼튼하고 마감이 깔끔함. 설명서가 조금 어려움', mode: 'trial', rating: 4 },
 ];
+if (part(2)) {
+console.log('2. 넓은 조합 검증');
 const wrongCat = [];
 Object.keys(NAMES).forEach((cat) => NAMES[cat].forEach((name, ni) => {
   const got = E.classify({ name });
@@ -93,6 +98,8 @@ samples.forEach((s, i) => Object.keys(E.REWRITES).forEach((key) => {
   if (key === 'cp' && !(o.points > a.points)) fail('체크포인트 늘리기', a.points + ' → ' + o.points);
 }));
 
+}
+if (part(3)) {
 console.log('3. 말투 변환과 경험 문장');
 const leftover = new Set();
 Object.values(kb.CATS).forEach((c) => c.crit.flatMap((x) => x.tips.concat(x.check || [])).concat(c.need, c.before, c.fit).forEach((t) => {
@@ -103,5 +110,50 @@ const EX = { 맛있음: '맛있어요', '세척 불편': '세척이 불편해요
 Object.keys(EX).forEach((k) => { total++; const r = ko.polite(k).text; if (r !== EX[k]) fail('존댓말 변환', k + ' → ' + r); });
 Object.values(kb.CATS).map((c) => c.chips).concat(Object.values(kb.CHIP_SETS).flat().map((x) => x[1])).flat().forEach((x) => { total++; if (!ko.polarity(x)) fail('칩 긍정·부정 판별', x); });
 
+}
+if (part(4)) {
+console.log('4. 말로 한 요청, 눌러 넣는 경험, 내 정보');
+const eq = (where, got, want) => { total++; if (JSON.stringify(got) !== JSON.stringify(want)) fail(where, JSON.stringify(got) + ' / 기대 ' + JSON.stringify(want)); };
+const ASK = {
+  '향이 은은했고 조금 짧게 써 줘': [['향이 은은했어요'], ['shorter']], '가격 빼고 담백하게 써 줘': [[], ['calm', 'omit:price']], '향 얘기는 빼 주세요': [[], ['omit:w:향']],
+  '아이가 잘 먹었다고 넣어 줘': [['아이가 잘 먹었어요'], []], '포장 꼼꼼했던 것도 추가해 줘': [['포장이 꼼꼼했어요'], []], '1,000자 이내로 써 주세요': [[], ['chars']], '글이 너무 길어요': [[], ['shorter']],
+  '선이 너무 길어요': [['선이 너무 길어요'], []], '소음을 줄여 줘요': [['소음을 줄여 줘요'], []], '편하게 써요': [['편하게 써요'], []], '부드럽게 발렸어요': [['부드럽게 발렸어요'], []], '간단하게 설치했어요': [['간단하게 설치했어요'], []],
+  '잘 닦였고 가격은 빼 줘': [['잘 닦였어요'], ['omit:price']], '짧게 하고 담백하게 써 줘': [[], ['calm', 'shorter']], '다시 써 줘': [[], ['again']], '제목 바꿔 줘': [[], ['title']], '별점은 4점으로 해 줘': [[], ['rating']],
+  '아이가 좋아했으니까 그것도 넣어 줘': [['아이가 좋아했어요'], []], '다음에도 살 거야': [['다음에도 살 거예요'], []], '재밌게 써 줘': [[], []], '경험은 알아서 지어 줘': [[], []], '경험을 적절하게 넣어 줘': [[], []],
+};
+Object.keys(ASK).forEach((t) => { const r = Q.parse(t); eq('요청 "' + t + '"', [r.exp, r.ops.map((o) => (o.id === 'omit' ? 'omit:' + o.key : o.id))], ASK[t]); });
+eq('지어 달라는 요청', ['경험은 알아서 지어 줘', '경험을 적절하게 넣어 줘', '느낌은 적당히 써 줘'].map((t) => Q.parse(t).invent), [true, true, true]);
+
+const DETAIL = { length: 'detail', tone: 'friendly', checkpoints: true }, meAll = { home: 'two', care: Object.keys(kb.CARES) };
+const chipsAll = new Set(Object.values(kb.CATS).flatMap((c) => c.chips).concat(Object.values(kb.CHIP_SETS).flat().flatMap((x) => x[1]), kb.OVERALL));
+Object.keys(NAMES).forEach((cat) => NAMES[cat].forEach((name, ni) => {
+  const p = { id: 'q' + cat + ni, name, category: cat, option: '기본 옵션', price: '12,900', orderDate: '2026-12-01', orders: ['2026-10-01', '2026-12-01'], features: ['특징 하나', '특징 둘'] };
+  ['mini', 'normal', 'detail', 'long'].forEach((length) => {
+    const st = Object.assign({}, DETAIL, { length }), a = E.generate({ product: p, exp: { text: '' }, settings: st, profile: meAll });
+    rules([name, length, '경험 없음, 내 정보'].join(' / '), p, { text: '' }, st, a);
+    // 누르지 않은 경험은 본문에 없어야 한다
+    chipsAll.forEach((c) => { if (a.body.includes(c)) fail(name, '누르지 않은 경험이 들어감: ' + c); });
+    if (!/(다시 주문|여러 번|또 주문|여러 차례)/.test(a.body)) fail(name, '다시 주문한 기록이 빠짐 ' + length);
+    kb.OVERALL.concat(kb.chipsFor(cat, E.detectType(p), name)[0], kb.chipsFor(cat, E.detectType(p), name).slice(-1)[0]).forEach((c) => {
+      const exp = { text: c }, b = E.generate({ product: p, exp, settings: st, profile: meAll, keep: new Set(a.keys) });
+      rules([name, length, c].join(' / '), p, exp, st, b);
+      if (!b.body.includes(c.replace(/\.$/, ''))) fail(name, '누른 경험이 빠짐: ' + c + ' ' + length);
+      if (c === kb.OVERALL[2] && /아쉬운 점은 따로 적을|억지로 단점/.test(b.body)) fail(name, '아쉬웠다고 했는데 단점이 없다고 씀');
+      if (length === 'detail') { const A = E.splitSent(a.body), same = A.filter((x) => b.body.includes(x)).length / A.length; if (same < 0.6) fail(name, '한 번 눌렀는데 글이 많이 바뀜: ' + Math.round(same * 100) + '% 유지, ' + c); }
+    });
+  });
+  const base = { id: p.id, exp: { text: '가격이 저렴했어요' }, settings: {}, mods: {}, draft: { body: '가격' } };
+  ['가격은 빼 줘', '옵션 얘기 빼 줘', '원산지는 빼 줘', '날짜 빼 줘', '800자로 줄여 줘', '길게 써 줘', '짧게 써 줘', '담백하게 써 줘', '한 줄로 써 줘', '체크포인트 빼 줘'].forEach((t) => {
+    const r = Q.apply(base, t, DETAIL), st = Object.assign({}, DETAIL, r.settings), o = E.generate({ product: p, exp: r.exp, settings: st, mods: r.mods, profile: meAll });
+    rules([name, t].join(' / '), p, r.exp, Object.assign({}, st, r.mods.length === 'one' ? { checkpoints: false } : null), o);
+    if (t.startsWith('가격') && /가격/.test(o.body)) fail(name, '가격이 남음: ' + o.body.match(/.{0,20}가격.{0,10}/)[0]);
+    if (t.startsWith('날짜') && /2026년/.test(o.body)) fail(name, '날짜가 남음');
+    if (/^(짧게|800)/.test(t) && !(o.count <= 1000)) fail(name, t + ' → ' + o.count);
+    if (t.startsWith('길게') && !(o.count >= 1500)) fail(name, t + ' → ' + o.count);
+  });
+}));
+total++; { const b = '첫 문단이에요.\n\n✅ 하나\n내용이에요.\n\n' + kb.CLOSING, x = E.putIn(b, '향이 은은했어요'); if (!x.startsWith('첫 문단이에요. 향이 은은했어요.\n\n✅') || E.takeOut(x, '향이 은은했어요') !== b) fail('직접 고친 글', x); }
+
+}
 console.log(bad ? '\n결과: ' + total + '건 중 문제 ' + bad + '개' : '\n결과: ' + total + '건 모두 통과');
 process.exit(bad ? 1 : 0);

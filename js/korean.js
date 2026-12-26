@@ -115,6 +115,7 @@
     if (/(려고|위해|위해서|때문에|용으로|필요해서|떨어져서|다 써서|싶어서|추천받아|추천받아서|추천으로|선물로)$/.test(t)) return ok(t + ' 구매했어요');
     if (/(는데|은데|한데|지만|고|서|니까|거든|더라고|네)$/.test(t)) return ok(t + '요');
     if (/더라$/.test(t)) return ok(t + '고요');
+    if (/거야$/.test(t)) return ok(t.slice(0, -1) + '예요');
     if (/(이야)$/.test(t)) return ok(copula(t.slice(0, -2)));
     if (/(최고|별로|굿|진짜|정도)야$/.test(t)) return ok(copula(t.slice(0, -1)));
     if (/듯$/.test(t)) return ok(t + '해요');

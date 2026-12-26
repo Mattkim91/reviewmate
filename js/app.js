@@ -1,9 +1,9 @@
 /* 리뷰메이트 화면과 저장 */
 (function () {
   'use strict';
-  const { engine: E, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
+  const { engine: E, request: Q, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.0.1';
+  const VERSION = '1.1.0';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -13,7 +13,7 @@
 
   /* ================= 저장 ================= */
   const EMPTY_EXP = { text: '', reason: '', period: '', place: '', rating: 0, mode: 'buy', repurchase: '' };
-  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, wiz: '', seeded: false });
+  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, profile: { home: '', care: [] }, wiz: '', seeded: false });
   let S = load();
   let aiCfg = loadAi();
 
@@ -21,6 +21,7 @@
     const o = Object.assign(DEFAULTS(), d && typeof d === 'object' ? d : {});
     ['products', 'history', 'templates'].forEach((k) => { if (!Array.isArray(o[k])) o[k] = []; });
     o.settings = Object.assign(DEFAULTS().settings, o.settings);
+    const me = Object.assign({}, o.profile); o.profile = { home: kb.HOMES[me.home] ? me.home : '', care: (Array.isArray(me.care) ? me.care : []).filter((k) => kb.CARES[k]) };
     o.products = o.products.filter((p) => p && p.name).map((p) => Object.assign({ status: 'wait', addedAt: Date.now(), features: [] }, p, { id: String(p.id || uid()), exp: Object.assign({}, EMPTY_EXP, p.exp) }));
     return o;
   }
@@ -42,12 +43,13 @@
   // 주문목록과 상품 페이지는 옵션을 다르게 적는다("1개, 600g"와 "600g × 1개"). 그래서 쿠팡 번호로 먼저 맞춘다.
   function findSame(p) {
     const num = (u, re) => ((String(u || '').match(re) || [])[1] || ''), pid = (x) => num(x.url, /products\/(\d+)/), vid = (x) => num(x.url, /vendorItemId=(\d+)/);
+    const core = (t) => String(t || '').replace(/,?\s*\d+개 주문$/, '');
     const clash = (x) => !!(vid(x) && vid(p) && vid(x) !== vid(p)); // 색상처럼 정말 다른 옵션
     const mine = S.products.filter((x) => !x.sample), same = pid(p) ? mine.filter((x) => pid(x) === pid(p)) : [];
-    return same.find((x) => vid(x) && vid(x) === vid(p))
-      || same.find((x) => (x.option && x.option === p.option) || (!clash(x) && (!x.option || !p.option)))
+    return mine.find((x) => vid(x) && vid(x) === vid(p))
+      || same.find((x) => (x.option && core(x.option) === core(p.option)) || (!clash(x) && (!x.option || !p.option)))
       || (same.length === 1 && !clash(same[0]) && !(same[0].orderDate && p.orderDate) ? same[0] : null)
-      || mine.find((x) => !(pid(x) && pid(p)) && x.name === p.name && (x.option || '') === (p.option || ''));
+      || mine.find((x) => !(pid(x) && pid(p)) && !clash(x) && x.name === p.name && core(x.option) === core(p.option));
   }
   function addProducts(list) {
     let added = 0, merged = 0; const ids = [];
@@ -55,7 +57,9 @@
       const p = I.normalize(raw), old = findSame(p);
       if (old) {
         ['brand', 'type', 'option', 'color', 'volume', 'price', 'origin', 'usage', 'orderDate', 'url', 'path'].forEach((k) => { if (!old[k] && p[k]) old[k] = p[k]; });
+        if (/\/products\/\d/.test(p.url) && !/\/products\/\d/.test(old.url)) old.url = p.url;
         if (p.features.length > (old.features || []).length) old.features = p.features;
+        if (p.orders.length) old.orders = [...new Set((old.orders || []).concat(p.orders))].sort().slice(-30);
         merged++; ids.push(old.id); return;
       }
       const it = Object.assign(p, { id: uid(), status: 'wait', addedAt: Date.now(), exp: Object.assign({}, EMPTY_EXP, raw.exp), sample: !!raw.sample });
@@ -73,37 +77,42 @@
 
   /* ================= 초안 만들기 ================= */
   const busy = new Set(); const undo = new Map();
-  function localDraft(p, avoid) {
-    const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid });
-    return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, by: 'app', at: Date.now() }, keys: o.keys };
+  const snap = (p, all) => JSON.stringify(Object.assign({ draft: p.draft, mods: p.mods, seed: p.seed }, all && { exp: p.exp, settings: p.settings }));
+  function remember(p, s) { const u = undo.get(p.id) || []; u.push(s); undo.set(p.id, u.slice(-10)); }
+  // keep: 쓰던 문장을 되도록 그대로 두고 고친다(이미 읽은 글이 덜 바뀐다)
+  function localDraft(p, avoid, keep) {
+    const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid, keep: new Set((keep && p.draft && p.draft.keys) || []), profile: S.profile });
+    return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, keys: o.keys, by: 'app', at: Date.now() }, keys: o.keys };
   }
-  async function writeDraft(p, { avoid, rewrite, quiet } = {}) {
-    if (p.draft) { const u = undo.get(p.id) || []; u.push(JSON.stringify({ draft: p.draft, mods: p.mods, seed: p.seed })); undo.set(p.id, u.slice(-10)); }
-    const local = localDraft(p, avoid), cfg = aiOn();
+  async function writeDraft(p, { avoid, rewrite, quiet, keep, request, before } = {}) {
+    if (p.draft) remember(p, before || snap(p));
+    const mine = p.draft && p.draft.myTitle, local = localDraft(p, avoid, keep), cfg = aiOn();
     let failed = '';
     if (cfg) {
       busy.add(p.id); refresh(p.id);
       try {
         const st = settingsOf(p), m = p.mods || {}, eff = Object.assign({}, st, m.length ? { length: m.length } : null, m.tone ? { tone: m.tone } : null), mode = E.modeOf(eff);
         const points = Math.min(6, (+st.points || mode.points) + (m.cp || 0));
-        const r = await AI.writeReview(cfg, { product: p, exp: p.exp, settings: eff, mode, points, rewrite, current: p.draft && p.draft.body });
+        const r = await AI.writeReview(cfg, { product: p, exp: p.exp, settings: eff, mode, points, rewrite, request, profile: S.profile, omit: (m.omit || []).map((x) => (x.startsWith('w:') ? x.slice(2) : OMIT_NAME[x] || x)), current: p.draft && p.draft.body });
         const titles = r.titles.map((t, i) => (t && ko.len(t) <= 30 && !kb.HYPE.test(t) ? t : local.draft.titles[i]));
         p.draft = { titles, pick: 0, body: r.body, mode: mode.id, min: mode.min, max: mode.max, by: 'ai', at: Date.now(), notes: r.ok ? [] : ['AI가 목표 분량을 맞추지 못했어요. 직접 고치거나 다시 써 주세요.'] };
       } catch (e) { failed = e.message; p.draft = local.draft; }
       busy.delete(p.id);
     } else p.draft = local.draft;
+    if (mine) { p.draft.titles[p.draft.pick] = mine; p.draft.myTitle = mine; }
     delete p.approvedAt; save();
     if (failed && !quiet) toast(failed + ' 이번에는 앱 엔진으로 썼어요.');
     return { keys: local.keys, failed };
   }
-  function undoDraft(p) { const u = undo.get(p.id) || [], o = u.pop(); if (!o) return false; const v = JSON.parse(o); p.draft = v.draft; p.mods = v.mods; p.seed = v.seed; save(); return true; }
+  function undoDraft(p) { const u = undo.get(p.id) || [], o = u.pop(); if (!o) return false; const v = JSON.parse(o); p.draft = v.draft; p.mods = v.mods; p.seed = v.seed; if (v.exp) { p.exp = v.exp; p.settings = v.settings; } save(); return true; }
+  const OMIT_NAME = { price: '가격', date: '주문 날짜', again: '다시 주문한 사실', option: '옵션과 용량', label: '원산지와 주의사항', feat: '상품 설명에 적힌 특징', home: '함께 사는 사람', care: '물건을 고르는 기준' };
   const titleOf = (p) => (p.draft ? p.draft.titles[p.draft.pick] || '' : '');
   const evalOf = (p) => E.evaluate({ product: p, exp: p.exp, settings: settingsOf(p), title: titleOf(p), body: p.draft.body, mode: p.draft.mode });
   const oneLine = (d) => d.mode === 'one';
   function lengthOk(d) { const n = ko.len(oneLine(d) ? d.body.split('\n')[0] : d.body); return n >= d.min && n <= d.max; }
 
   let bulk = null;
-  async function runBulk() {
+  async function runBulk(intro) {
     const targets = waiting().filter((p) => !p.draft); if (!targets.length || bulk) return;
     const avoid = new Set(); let failed = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
     for (const p of targets) {
@@ -114,7 +123,7 @@
     }
     const made = targets.filter((p) => p.draft), good = made.filter((p) => lengthOk(p.draft) && p.draft.body.endsWith(kb.CLOSING) && p.draft.titles.every((t) => ko.len(t) <= 30)).length;
     bulk = null; render();
-    toast('초안 ' + made.length + '건을 만들었어요.' + (good < made.length ? ' ' + (made.length - good) + '건은 분량을 확인해 주세요.' : '') + (failed ? ' AI 연결이 안 된 ' + failed + '건은 앱 엔진으로 썼어요.' : ''));
+    toast((typeof intro === 'string' ? intro + ' ' : '') + '초안 ' + made.length + '건을 만들었어요.' + (good < made.length ? ' ' + (made.length - good) + '건은 분량을 확인해 주세요.' : '') + (failed ? ' AI 연결이 안 된 ' + failed + '건은 앱 엔진으로 썼어요.' : ''));
   }
 
   /* ================= 승인, 등록, 보관 ================= */
@@ -132,26 +141,17 @@
   let returning = null;
   function approve(p) {
     if (!p.draft || busy.has(p.id)) return;
-    const go = () => {
-      const fixed = fixFixed(p);
-      const ok = U.copyNow(p.draft.body);
-      const finish = (copied) => {
-        if (!copied) { showManualCopy(p.draft.body); return; }
-        p.approvedAt = Date.now(); toHistory(p); 
-        if (p.sample) { refresh(p.id); toast('본문을 복사했어요. 샘플은 연습용이라 쿠팡으로 이동하지 않아요.'); return; }
-        const w = window.open(REVIEW_URL, '_blank'); if (w) { try { w.opener = null; } catch (e) { /* 다른 사이트라 바꿀 수 없음 */ } }
-        returning = p.id; refresh(p.id);
-        if (!w) afterApprove(p, true); else toast(fixed ? '빠진 고정 문구를 채워 복사했어요.' : '본문을 복사했어요. 쿠팡에서 붙여 넣어 주세요.');
-      };
-      if (ok) finish(true); else U.copy(p.draft.body).then(finish);
+    const fixed = fixFixed(p);
+    const ok = U.copyNow(p.draft.body);
+    const finish = (copied) => {
+      if (!copied) { showManualCopy(p.draft.body); return; }
+      p.approvedAt = Date.now(); toHistory(p); 
+      if (p.sample) { refresh(p.id); toast('본문을 복사했어요. 샘플은 연습용이라 쿠팡으로 이동하지 않아요.'); return; }
+      const w = window.open(REVIEW_URL, '_blank'); if (w) { try { w.opener = null; } catch (e) { /* 다른 사이트라 바꿀 수 없음 */ } }
+      returning = p.id; refresh(p.id);
+      if (!w) afterApprove(p, true); else toast(fixed ? '빠진 고정 문구를 채워 복사했어요.' : '본문을 복사했어요. 쿠팡에서 붙여 넣어 주세요.');
     };
-    if (E.hasExp(p.exp)) { go(); return; }
-    sheet((close) => [
-      h('h2', '직접 써 본 내용이 아직 없어요'),
-      h('p', '상품 정보로만 쓴 초안이에요. 써 본 느낌을 한 줄만 더해도 훨씬 도움이 되는 후기가 돼요.'),
-      h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => close(() => { ui.open = p.id; if (route().name === 'queue') { refresh(p.id); const t = document.querySelector('[data-id="' + p.id + '"] .voice textarea'); if (t) t.focus(); } else nav('write/2'); }) }, '한 줄 경험 적기'),
-        h('button.btn.full', { type: 'button', onclick: () => { go(); if (U.sheetOpen()) close(); } }, '이대로 복사')),
-    ]);
+    if (ok) finish(true); else U.copy(p.draft.body).then(finish);
   }
   function showManualCopy(text) {
     sheet((close) => [h('h2', '직접 복사해 주세요'), h('p.sub', '브라우저가 자동 복사를 막았어요. 아래 글을 길게 눌러 모두 선택한 뒤 복사해 주세요.'), h('textarea', { readOnly: true, rows: 10, onfocus: (e) => e.target.select() }, text), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]);
@@ -168,8 +168,10 @@
     ]);
   }
   function setStatus(p, st, msg) {
-    const before = { status: p.status, doneAt: p.doneAt }; p.status = st; if (st === 'done') p.doneAt = Date.now(); if (ui.open === p.id) ui.open = null; save(); render();
-    toast(msg, { label: '되돌리기', run: () => { Object.assign(p, before); save(); render(); } });
+    const on = ui.open === p.id && route().name === 'queue' && p.status === 'wait', line = queueList('wait'), next = on && line.slice(line.indexOf(p) + 1).concat(line).find((x) => x !== p && x.draft);
+    const before = { status: p.status, doneAt: p.doneAt }; p.status = st; if (st === 'done') p.doneAt = Date.now(); if (ui.open === p.id) ui.open = next ? next.id : null; save(); render();
+    const el = next && document.querySelector('.item[data-id="' + next.id + '"]'); if (el) el.scrollIntoView(); // 다음 초안을 이어서 검토한다
+    toast(msg, { label: '되돌리기', run: () => { Object.assign(p, before); if (on) ui.open = p.id; save(); render(); } });
   }
   function markDone(p) { if (p.draft) toHistory(p, true); setStatus(p, 'done', '등록 완료로 옮겼어요.'); }
   function copyBtn(label, get, msg, cls) { return h('button.btn' + (cls || '.small'), { type: 'button', onclick: async () => { const t = get(); (await U.copy(t)) ? toast(msg) : showManualCopy(t); } }, label); }
@@ -228,7 +230,7 @@
   }
   function editTitle(p) {
     const d = p.draft, cnt = h('span.sub.num'), inp = h('input', { type: 'text', autofocus: true, value: titleOf(p), 'aria-label': '제목', oninput: () => draw() });
-    const ok = h('button.btn.main.full', { type: 'button', onclick: () => { d.titles[d.pick] = E.clean(inp.value); save(); closeSheet(() => refresh(p.id)); } }, '저장');
+    const ok = h('button.btn.main.full', { type: 'button', onclick: () => { d.titles[d.pick] = d.myTitle = E.clean(inp.value); save(); closeSheet(() => refresh(p.id)); } }, '저장');
     const draw = () => { const n = ko.len(inp.value.trim()); cnt.textContent = n + ' / 30자'; ok.disabled = !n || n > 30; }; draw();
     sheet(() => [h('h2', '제목 고치기'), inp, cnt, h('div.acts', ok)]);
   }
@@ -245,10 +247,64 @@
     return h('div.stack', U.voice(ta, '사용 경험'), chips);
   }
 
+  /* ================= 검토하면서 고치기 ================= */
+  // 맞는 말만 눌러 넣는다. 앱이 먼저 넣어 두는 경험은 없다.
+  function feelBox(p) {
+    const lines = Q.splitExp(p.exp.text), has = (c) => lines.some((x) => Q.same(x, c)), ready = kb.chipsFor(E.classify(p), E.detectType(p), p.name).slice(0, 8);
+    const own = lines.filter((x) => !kb.OVERALL.concat(ready).some((c) => Q.same(c, x)));
+    const chip = (c, short) => h('button.chip', { type: 'button', 'data-c': c, 'aria-label': short === true ? c : null, 'aria-pressed': String(has(c)), onclick: () => toggleFeel(p, c) }, short === true ? c.replace('전체적으로 ', '').replace('만족스러웠', '만족했') : c);
+    return h('div.stack.feel', h('div', h('h3', '써 보니 어땠나요?'), h('p.sub', '맞는 말만 누르면 본문에 바로 들어가요. 누르지 않아도 복사할 수 있어요.')),
+      h('div.chips.three', kb.OVERALL.map((c) => chip(c, true))), h('div.chips', own.concat(ready).map((c) => chip(c))));
+  }
+  async function toggleFeel(p, c) {
+    const lines = Q.splitExp(p.exp.text), on = lines.some((x) => Q.same(x, c)), before = snap(p, true), gone = on ? [c] : kb.OVERALL.includes(c) ? lines.filter((x) => kb.OVERALL.includes(x)) : [];
+    p.exp.text = lines.filter((x) => !gone.some((y) => Q.same(x, y))).concat(on ? [] : [c]).join('\n'); save();
+    // 눌렀다가 다시 뺐을 때는 그 전에 읽은 초안을 그대로 되살린다
+    const old = on && !byHand(p) && (undo.get(p.id) || []).map((x) => JSON.parse(x)).reverse().find((v) => v.exp && v.draft && !v.draft.edited && ['text', 'rating', 'mode'].every((k) => v.exp[k] === p.exp[k]) && JSON.stringify([v.mods || {}, v.seed || 0, v.settings || {}]) === JSON.stringify([p.mods || {}, p.seed || 0, p.settings || {}]));
+    if (old) { remember(p, before); const mine = p.draft.myTitle; p.draft = old.draft; if (mine) p.draft.titles[p.draft.pick] = p.draft.myTitle = mine; delete p.approvedAt; save(); }
+    else if (p.draft) { if (byHand(p)) { remember(p, before); patchDraft(p, on ? [] : [c], gone); } else await writeDraft(p, { keep: true, before }); }
+    refresh(p.id);
+    const b = [...document.querySelectorAll('.item[data-id="' + p.id + '"] .feel .chip')].find((x) => x.dataset.c === c); if (b) b.focus({ preventScroll: true });
+    if (p.draft) toast(on ? '본문에서 뺐어요.' : '본문에 넣었어요.', { label: '되돌리기', run: () => { undoDraft(p); refresh(p.id); } });
+  }
+  // 직접 고쳤거나 AI가 쓴 글은 새로 쓰지 않고 그 문장만 넣고 뺀다
+  const byHand = (p) => !!p.draft && p.draft.mode !== 'one' && (p.draft.edited || p.draft.by === 'ai');
+  function patchDraft(p, add, gone) {
+    const calm = (p.mods && (p.mods.pro || p.mods.tone === 'calm')) || (!(p.mods && p.mods.tone) && settingsOf(p).tone === 'calm');
+    (gone || []).forEach((x) => { p.draft.body = E.takeOut(p.draft.body, ko.polite(x).text); });
+    add.forEach((x) => { p.draft.body = E.putIn(p.draft.body, ko.polite(x).text, calm); });
+    delete p.approvedAt; save();
+  }
+  const asked = new Map(); // 아직 보내지 않은 요청 글
+  function requestBox(p) {
+    const ta = h('textarea', { rows: 2, 'aria-label': '내 경험이나 고칠 점', placeholder: '예: 향이 은은했고 조금 짧게 써 줘', value: asked.get(p.id) || '', oninput: (e) => asked.set(p.id, e.target.value) }); U.grow(ta);
+    return h('div.stack.ask', h('div', h('h3', '내 경험이나 고칠 점 말하기'), h('p.sub', '말하듯이 적어 주세요. "가격은 빼 줘", "800자로 줄여 줘"도 돼요.')), U.voice(ta, '내 경험이나 고칠 점'), h('button.btn.soft.full', { type: 'button', onclick: () => sendRequest(p, ta.value) }, '이대로 고치기'));
+  }
+  async function sendRequest(p, text) {
+    if (!text.trim()) { toast('겪은 일이나 고칠 점을 적어 주세요.'); return; }
+    if (busy.has(p.id)) return;
+    const before = snap(p, true), r = Q.apply(p, text, S.settings), ai = !!aiOn(), miss = r.failed.concat(ai ? [] : r.unknown.map((x) => '"' + x + '"' + josaEnd(x) + ' 앱이 알아듣지 못했어요'));
+    const invent = r.invent ? '써 보지 않은 느낌은 지어 넣지 않아요. 맞는 말을 눌러 주세요.' : '';
+    const full = r.rewrite || r.reseed || (ai && r.unknown.length > 0);
+    if (!full && !r.added.length && !r.title) { toast(invent || (miss[0] ? miss[0] + '. 직접 수정에서 고쳐 주세요.' : '이미 들어 있는 내용이에요.')); return; }
+    if (full && p.draft.edited && !ai && !(await confirmSheet({ title: '직접 고친 글을 새로 쓸까요?', text: '요청대로 새로 쓰면 직접 고친 부분은 사라져요. 바로 되돌릴 수 있어요.', yes: '새로 쓰기' }))) return;
+    asked.delete(p.id); ui.edit.delete(p.id);
+    p.exp = r.exp; p.settings = r.settings; p.mods = r.mods; if (r.reseed) p.seed = (p.seed || 0) + 1;
+    let failed = '';
+    if (full || (r.added.length && !byHand(p))) failed = (await writeDraft(p, { keep: !r.reseed, before, request: ai ? text.trim() : '' })).failed;
+    else { remember(p, before); if (r.added.length) patchDraft(p, r.added); }
+    if (r.title && !full) { delete p.draft.myTitle; p.draft.pick = (p.draft.pick + 1) % p.draft.titles.length; }
+    save(); refresh(p.id);
+    if (failed) return;
+    toast([ai && full ? '요청대로 고쳤어요.' : r.said.join(', ') + '.', miss[0] && miss[0] + '.', invent].filter((x) => x && x !== '.').join(' '), { label: '되돌리기', run: () => { undoDraft(p); refresh(p.id); } });
+  }
+  const josaEnd = (x) => ko.josa(x, '은').slice(x.length);
+
   /* ================= 승인 대기함 ================= */
+  const queueList = (tab) => S.products.filter((p) => p.status === tab).sort((a, b) => (a.sample ? 1 : 0) - (b.sample ? 1 : 0) || (tab === 'done' ? (b.doneAt || 0) - (a.doneAt || 0) : 0));
   function screenQueue() {
-    const wait = waiting(), none = wait.filter((p) => !p.draft), by = { wait, done: S.products.filter((p) => p.status === 'done'), skip: S.products.filter((p) => p.status === 'skip') };
-    const list = by[ui.tab].slice().sort((a, b) => (a.sample ? 1 : 0) - (b.sample ? 1 : 0) || (ui.tab === 'done' ? (b.doneAt || 0) - (a.doneAt || 0) : 0));
+    const wait = waiting(), none = wait.filter((p) => !p.draft), by = { done: S.products.filter((p) => p.status === 'done'), skip: S.products.filter((p) => p.status === 'skip') };
+    const list = queueList(ui.tab);
     const hasSample = S.products.some((p) => p.sample);
     return [
       head('승인 대기함', h('span.badge.num', '승인 대기 ' + wait.length + '건')),
@@ -270,7 +326,7 @@
     if (p.status === 'skip') return h('span.state.none', '건너뜀');
     if (!p.draft) return h('span.state.none', '초안 없음');
     if (p.approvedAt) return h('span.state', '복사함, 등록 확인 전');
-    return h('span.state' + (E.hasExp(p.exp) ? '' : '.warn'), (E.hasExp(p.exp) ? '초안 완성' : '경험 한 줄 필요') + ', ' + n2(ko.len(p.draft.body)) + '자');
+    return h('span.state', '초안 완성' + (E.hasExp(p.exp) ? ', 경험 반영' : '') + ', ' + n2(ko.len(p.draft.body)) + '자');
   }
   function queueItem(p) {
     const open = ui.open === p.id, sub = [p.sample && '샘플', p.option && !p.name.includes(p.option) && p.option, p.orderDate && p.orderDate.replace(/-/g, '. ') + '.'].filter(Boolean).join(' · ');
@@ -291,18 +347,13 @@
         h('button.btn.small.warn', { type: 'button', onclick: () => removeProduct(p) }, '삭제')));
     }
     if (busy.has(p.id)) return h('p.sub', 'AI가 초안을 쓰고 있어요. 보통 1분 안에 끝나요.');
-    const expBox = h('div.stack', h('h3', '한 줄 경험'), expField(p, 1),
-      h('button.btn.soft.full', { type: 'button', onclick: async () => {
-        if (!E.hasExp(p.exp)) { toast('써 본 느낌을 한 줄 적어 주세요.'); return; }
-        const had = !!p.draft; await writeDraft(p); ui.edit.delete(p.id); refresh(p.id); if (!busy.size) toast(had ? '경험을 넣어 다시 썼어요.' : '초안을 만들었어요.', had ? { label: '되돌리기', run: () => { undoDraft(p); refresh(p.id); } } : null);
-      } }, p.draft ? '한 줄 경험 추가 후 재생성' : '이 경험으로 초안 만들기'));
     const more = h('div.row.wrap', { style: 'gap:4px 16px' },
       h('button.link', { type: 'button', onclick: () => { S.wiz = p.id; save(); nav(p.draft ? 'write/4' : 'write/2'); } }, '단계별로 자세히 쓰기'),
       h('button.link', { type: 'button', onclick: () => editProduct(p) }, '상품 정보 수정'),
       h('button.link', { type: 'button', onclick: () => sheet((close) => [h('h2', '이런 사진을 함께 올려 보세요'), photoList(p), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]) }, '사진 추천'));
     const skip = h('button.btn', { type: 'button', onclick: () => setStatus(p, 'skip', '건너뛴 상품으로 옮겼어요.') }, '건너뛰기');
-    if (!p.draft) return h('div.gap', expBox, h('div.acts', h('div.two', h('button.btn', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '바로 초안 만들기'), skip)), more);
-    return h('div.cols.wide2', draftEditor(p), h('div.gap', expBox, h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
+    if (!p.draft) return h('div.gap', feelBox(p), h('div.acts', h('button.btn.main.full', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '초안 만들기'), skip), more);
+    return h('div.cols.wide2', draftEditor(p), h('div.gap', feelBox(p), requestBox(p), h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
   }
   const approveBtn = (p) => h('button.btn.main.full', { type: 'button', onclick: () => approve(p) }, '승인 & 복사 (쿠팡 등록 이동)');
   async function removeProduct(p) {
@@ -339,7 +390,8 @@
     ui.incoming = []; ui.caps = null;
     const msg = [r.added && r.added + '개를 추가했어요.', r.merged && r.merged + '개는 이미 있어서 정보만 채웠어요.'].filter(Boolean).join(' ');
     if (ui.back === 'write' && r.ids.length) { ui.back = ''; S.wiz = r.ids[0]; save(); nav('write/2'); } else { ui.tab = 'wait'; ui.open = r.ids.length === 1 ? r.ids[0] : null; nav('queue'); }
-    toast(msg);
+    // 상품을 넣으면 초안까지 이어서 쓴다. AI를 켜 두었으면 요금이 들 수 있어서 버튼을 누를 때만 쓴다.
+    if (location.hash === '#queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(msg); else toast(msg);
   }
   const ADD = { coupang: '쿠팡에서 가져오기', capture: '캡처 이미지', paste: '붙여넣기·파일', manual: '직접 입력', sample: '샘플' };
   function screenAdd() {
@@ -573,10 +625,22 @@
     const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restore(f); } });
     return [head('설정'), h('div.gap',
       h('section.stack', h('h2', '새 초안의 기본 설정'), settingsForm(S.settings, (k, v) => { S.settings[k] = v; save(); })),
+      h('section.stack', h('h2', '나에 대한 정보(선택)'), profileForm()),
       h('section.stack', h('h2', 'AI 연결(선택)'), aiForm()),
       h('section.stack', h('h2', '백업과 옮기기'), h('div.card.stack', h('p', '내용은 이 기기의 브라우저에만 저장돼요. 다른 휴대폰이나 PC로 옮기려면 백업 파일을 만들어 그 기기에서 불러오세요. API 키는 백업에 들어가지 않아요.'), h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: backup }, '백업 파일 만들기'), h('button.btn.small', { type: 'button', onclick: () => file.click() }, '백업 불러오기')), file)),
       installEvt && h('div.card', h('button.btn.soft.full', { type: 'button', onclick: async () => { const e = installEvt; installEvt = null; e.prompt(); await e.userChoice; render(); } }, '홈 화면에 앱으로 추가')),
       h('div.row.between', h('span.sub', '리뷰메이트 ' + VERSION), h('button.link', { type: 'button', onclick: async () => { if (await confirmSheet({ title: '모든 내용을 지울까요?', text: '상품, 초안, 히스토리, 양식과 저장한 API 키를 이 기기에서 지워요. 되돌릴 수 없어요.', yes: '모두 지우기', danger: true })) { localStorage.removeItem(AI_KEY); aiCfg = loadAi(); S = DEFAULTS(); S.seeded = true; save(); undo.clear(); nav('queue'); toast('모두 지웠어요.'); } } }, '모든 내용 지우기')))];
+  }
+  function profileForm() {
+    const me = S.profile, group = (label, list, isOn, pick) => {
+      const box = h('div.chips', { role: 'group', 'aria-label': label }), draw = () => box.replaceChildren(...Object.keys(list).map((k) => h('button.chip', { type: 'button', 'aria-pressed': String(isOn(k)), onclick: (e) => { pick(k); save(); const i = [...box.children].indexOf(e.currentTarget); draw(); box.children[i].focus(); } }, list[k][0])));
+      draw(); return h('div.f', h('span', label), box);
+    };
+    const plain = aiOn() ? [] : waiting().filter((p) => p.draft && p.draft.by === 'app' && !p.draft.edited && !p.approvedAt);
+    return h('div.card', h('p', { style: 'margin-bottom:16px' }, '한 번 골라 두면 어울리는 상품의 초안에 자동으로 들어가요. 새로 쓰는 초안부터 적용돼요.'),
+      group('함께 사는 사람', kb.HOMES, (k) => me.home === k, (k) => { me.home = me.home === k ? '' : k; }),
+      group('물건을 고를 때 먼저 보는 것', kb.CARES, (k) => me.care.includes(k), (k) => { me.care = me.care.includes(k) ? me.care.filter((x) => x !== k) : me.care.concat(k); }),
+      plain.length > 0 && h('button.btn.soft.full', { type: 'button', style: 'margin-top:20px', onclick: async () => { for (const p of plain) await writeDraft(p, { keep: true, quiet: true }); toast('초안 ' + plain.length + '건에 반영했어요. 직접 고친 글은 그대로 뒀어요.'); } }, '이미 쓴 초안 ' + plain.length + '건에도 반영'));
   }
   function aiForm() {
     const P = AI.PROVIDERS, pv = aiCfg.provider, info = P[pv], dl = h('datalist', { id: 'models' });
@@ -601,7 +665,7 @@
     if (!(await confirmSheet({ title: '백업을 불러올까요?', text: '상품 ' + d.products.length + '개, 히스토리 ' + d.history.length + '건을 지금 내용에 합쳐요. 같은 상품은 백업 내용으로 바뀌어요.', yes: '불러오기' }))) return;
     ['products', 'history', 'templates'].forEach((k) => { const ids = new Set(d[k].map((x) => x.id)); S[k] = d[k].concat(S[k].filter((x) => !ids.has(x.id))); }); // 백업에 있던 내용이 우선
     const seen = new Set(); S.products = S.products.filter((p) => { if (!p.sample) return true; if (seen.has(p.sampleName)) return false; seen.add(p.sampleName); return true; });
-    S.history.sort((a, b) => b.at - a.at); S.settings = d.settings; save(); render(); toast('백업을 불러왔어요.');
+    S.history.sort((a, b) => b.at - a.at); S.settings = d.settings; if (d.profile.home || d.profile.care.length) S.profile = d.profile; save(); render(); toast('백업을 불러왔어요.');
   }
 
   /* ================= 시작 ================= */
@@ -623,5 +687,6 @@
 
   if (!S.seeded) { S.seeded = true; if (!S.products.length) addSamples(); save(); }
   render();
+  if (route().name === 'queue' && !aiOn() && waiting().some((p) => !p.draft)) runBulk(); // 열자마자 검토할 수 있게
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
