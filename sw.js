@@ -1,5 +1,5 @@
 /* 인터넷이 되면 항상 새 버전을 받고, 안 되면 마지막으로 받은 화면을 보여 준다. */
-const CACHE = 'reviewmate-4', SHARE = 'reviewmate-share';
+const CACHE = 'reviewmate-5', SHARE = 'reviewmate-share';
 const FILES = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'].concat(['korean', 'kb', 'engine', 'request', 'samples', 'import', 'extractor', 'ai', 'ui', 'app'].map((f) => 'js/' + f + '.js'));
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k !== SHARE).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });

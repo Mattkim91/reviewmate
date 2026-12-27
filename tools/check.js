@@ -1,10 +1,11 @@
-/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~5를 붙인다: node tools/check.js 4)
+/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~6을 붙인다: node tools/check.js 4)
    1) 샘플 6건을 앱과 같은 방식으로 일괄 생성해 필수 규칙을 확인
    2) 분량 7종, 말투 3종, 재작성 8종, 품목 48종을 섞어 같은 규칙을 넓게 확인
    3) 말투 변환과 경험 문장  4) 말로 한 요청, 눌러 넣는 경험, 내 정보와 다시 주문한 기록
-   5) 주문목록 캡처에서 읽은 글자를 상품으로 나누기 */
+   5) 주문목록 캡처에서 읽은 글자를 상품으로 나누기
+   6) 북마크 코드가 줄인 뒤에도 문법에 맞고, 휴대폰용에는 상품 페이지를 이어 읽는 부분이 없는지 */
 const path = require('path');
-['korean', 'kb', 'engine', 'request', 'samples', 'import'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
+['korean', 'kb', 'engine', 'request', 'samples', 'import', 'extractor'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
 const { engine: E, request: Q, kb, ko, samples } = globalThis.RM;
 const only = process.argv[2] || '', part = (n) => !only || only === String(n);
 let bad = 0, total = 0;
@@ -185,6 +186,16 @@ if (part(5)) {
   eq('같은 상품', [n('모의 순한 물티슈 캡형, 100매', '모의 순한 물터슈 캡형, 100매'), n('모의 순한 물티슈 캡형 도톰한 엠보…', '모의 순한 물티슈 캡형 도톰한 엠보싱, 100매')].join(), 'true,true');
   eq('다른 옵션', [n('모의 베이직 반팔 티셔츠, 블랙', '모의 베이직 반팔 티셔츠, 블루'), n('모의 두꺼운 양말, L', '모의 두꺼운 양말, M'), n('모의 물티슈 100매', '모의 물티슈 70매')].join(), 'false,false,false');
   eq('다음 주에 다시 올린 상품', String(I.same(Object.assign({}, r.items[1], { name: '모의 제주 감글' }), I.normalize({ name: '모의 제주 감귤', option: '5kg, 1박스', price: '18500', orderDate: '2026-12-20', orders: ['2026-12-20'] }))), 'true');
+}
+if (part(6)) {
+  console.log('6) 북마크 코드');
+  const X = globalThis.RM.extractor, want = (name, ok) => { total++; if (!ok) fail(name, '기대와 다름'); };
+  [false, true].forEach((phone) => {
+    const who = phone ? '휴대폰' : 'PC', s = X.script('https://example.com/index.html', 'https://example.com', phone), b = X.bookmarklet('https://example.com/index.html', 'https://example.com', phone);
+    let ok = true; try { new Function(s); } catch (e) { ok = false; } want(who + ' 문법', ok);
+    want(who + ' 북마크를 풀면 같은 코드', decodeURIComponent(b.slice('javascript:'.length)) === s + 'void 0;'); want(who + ' 줄바꿈이 그대로 남지 않음', !/[\n\s]/.test(b));
+    want(who + ' 상품 페이지 이어 읽기', /fetch\(/.test(s) === !phone && /상세정보 포함 추출/.test(s) === !phone); want(who + ' 설명은 뺌', !/^\s*\/[/*]/m.test(s));
+  });
 }
 console.log(bad ? '\n결과: ' + total + '건 중 문제 ' + bad + '개' : '\n결과: ' + total + '건 모두 통과');
 process.exit(bad ? 1 : 0);

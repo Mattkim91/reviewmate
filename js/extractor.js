@@ -5,7 +5,7 @@
   'use strict';
   const RM = (g.RM = g.RM || {});
 
-  function reviewmateExtractor(APP_URL, APP_ORIGIN) {
+  function reviewmateExtractor(APP_URL, APP_ORIGIN, PHONE) {
     var STORE = 'reviewmate.items';
     var onCoupang = /(^|\.)coupang\.com$/.test(location.hostname);
     if (!onCoupang && location.origin !== APP_ORIGIN) { alert('쿠팡 주문목록, 리뷰 목록, 상품 페이지에서 눌러 주세요.'); return; }
@@ -44,6 +44,7 @@
       var days = (hit.orders || []).concat(o.orders || []).filter(function (d, i, a) { return d && a.indexOf(d) === i; });
       if (days.length) hit.orders = days;
       Object.keys(o).forEach(function (k) { var v = o[k]; if (k === 'orders' || v == null || v === '' || (Array.isArray(v) && !v.length)) return; if (!hit[k] || (Array.isArray(v) && v.length > (hit[k] || []).length)) hit[k] = v; });
+      return hit;
     }
 
     /* 1) 화면에 함께 실려 온 자료(JSON)에서 찾기 */
@@ -79,16 +80,24 @@
       return '';
     }
     function box(el, need) { for (var n = el, i = 0; n && i < 7; n = n.parentElement, i++) { var t = n.innerText || n.textContent || ''; if (need(n, t) && t.length < 700) return n; } return null; }
-    /* 취소·반품 묶음은 "취소완료"처럼 상태로 시작한다 */
-    function canceled(el) {
+    /* 상품 묶음은 "취소완료", "배송중"처럼 상태로 시작한다. gone: 취소·반품, coming: 아직 오는 중, got: 받음 */
+    function stage(el) {
       for (var n = el, i = 0; n && i < 11; n = n.parentElement, i++) {
-        var t = clean(n.innerText || n.textContent).slice(0, 12);
-        if (/^(취소|반품|환불|회수)\s*(완료|접수|요청|진행|처리)/.test(t)) return true;
-        if (/^(배송\s*(완료|중|준비|지시)|상품\s*준비|결제\s*완료|주문\s*접수|구매\s*확정|교환\s*(완료|접수|진행))/.test(t)) return false;
+        var t = clean(n.innerText || n.textContent).slice(0, 26);
+        if (/^(취소|반품|환불|회수)\s*(완료|접수|요청|진행|처리)/.test(t)) return 'gone';
+        if (/^(배송\s*완료|구매\s*확정|교환\s*(완료|접수|진행))/.test(t)) return 'got';
+        if (/^(배송\s*(중|준비|지시)|상품\s*준비|결제\s*완료|주문\s*접수)/.test(t) || /^(오늘|내일|모레|\d{1,2}\/\d{1,2}|\d{1,2}월)[^가-힣]*.{0,12}도착\s*예정/.test(t)) return 'coming';
       }
-      return false;
+      return '';
     }
-    var LINKS = 'a[href*="/vp/products/"], a[href*="productId="], a[href*="vendorItemId="]';
+    function canceled(el) { return stage(el) === 'gone'; }
+    /* 아직 받지 않은 상품은 후기를 쓸 수 없으니 표시해 둔다. 한 번이라도 받은 상품은 표시하지 않는다 */
+    function mark(x, stages) {
+      if (!stages.length) return;
+      if (stages.some(function (s) { return s !== 'coming'; })) x.got = 1;
+      if (x.got) delete x.coming; else x.coming = 1;
+    }
+    var LINKS = 'a[href*="/products/"], a[href*="productId="], a[href*="vendorItemId="]';
     function links() { return Array.prototype.filter.call(document.querySelectorAll(LINKS), function (a) { return !a.closest('#reviewmate-panel') && !a.closest('header, footer, nav, aside'); }); }
     var dead = {}, squash = function (s) { return String(s || '').replace(/\s+/g, ''); }, pageText = squash(document.body.innerText || document.body.textContent);
     function shown(name) { return pageText.indexOf(squash(name).slice(0, 16)) >= 0; }
@@ -101,6 +110,18 @@
         var b = box(a, function (n, t) { return /\d\s*원/.test(t); }), bt = b ? clean(b.innerText || b.textContent) : '', q = +((bt.match(/원\s*[·•]?\s*(\d+)\s*개/) || [])[1] || 0);
         var s = splitName(nm); if (q > 1) s.option += (s.option ? ', ' : '') + q + '개 주문';
         add({ name: s.name, option: s.option, url: pid(a.href) ? a.href : v ? 'https://mc.coupang.com/ssr/sdp/link?vendorItemId=' + v : a.href, price: won(bt), orderDate: dateNear(a), orders: [orderedOn(a)] });
+      });
+    }
+    /* 휴대폰 화면처럼 상품에 링크가 없을 때: 상품 사진 둘레의 글자로 찾는다. 주문일과 "12,900원 · 1개"가 함께 있는 것만 담아 광고와 추천 상품을 거른다 */
+    function scanThumbs() {
+      document.querySelectorAll('img, [style*="background-image"]').forEach(function (im) {
+        if (im.closest('#reviewmate-panel, header, footer, nav, aside')) return;
+        var QTY = /원\s*[^\d가-힣]{0,3}\s*(\d+)\s*개/, b = box(im, function (n, t) { return QTY.test(clean(t)) && best(t.split('\n').map(clean)).length > 3; }); if (!b) return;
+        var day = '', st = stage(b), t = clean(b.innerText || b.textContent), q = +(t.match(QTY) || [])[1] || 0; if (st === 'gone') return;
+        for (var n = b, i = 0; n && i < 8 && !day; n = n.parentElement, i++) { var m = (n.innerText || n.textContent || '').match(/20\d{2}\s*[.\-\/년]\s*\d{1,2}\s*[.\-\/월]\s*\d{1,2}\s*[.일]?\s*주문/g); if (m) { if (m.length > 1) return; day = ymd(m[0]); } }
+        if (!day) return;
+        var s = splitName(best(lines(b))); if (q > 1) s.option += (s.option ? ', ' : '') + q + '개 주문';
+        var x = add({ name: s.name, option: s.option, price: won(t), orderDate: day, orders: [day] }); if (x) mark(x, [st]);
       });
     }
     function scanReview() {
@@ -154,17 +175,23 @@
       return o;
     }
 
-    var isDetail = /\/vp\/products\/\d+/.test(location.pathname) || document.querySelector('[data-reviewmate-detail]');
+    var isDetail = /\/v[pm]\/products\/\d+/.test(location.pathname) || document.querySelector('[data-reviewmate-detail]');
     if (isDetail) { var d0 = detail(document, location.href); if (d0) add(d0, true); }
     else {
       var alive = {}; links().forEach(function (a) { var v = vid(a.href); if (v) { if (canceled(a)) dead[v] = 1; else alive[v] = 1; } });
       Object.keys(alive).forEach(function (v) { delete dead[v]; });
       document.querySelectorAll('script#__NEXT_DATA__, script[type="application/json"]').forEach(function (s) { try { walk(JSON.parse(s.textContent), '', 0); } catch (e) { /* 건너뜀 */ } });
-      scanLinks(); scanReview();
+      scanLinks(); scanReview(); if (!links().length) scanThumbs();
+      var ls = links().map(function (a) { return { v: vid(a.href), p: pid(a.href), t: squash(a.innerText || a.textContent), s: stage(a) }; });
+      items.forEach(function (x) {
+        var v = vid(x.url), p = pid(x.url), near = v ? ls.filter(function (l) { return l.v === v; }) : [];
+        if (!near.length) near = ls.filter(function (l) { return (!v || !l.v) && (p && l.p ? l.p === p : l.t.indexOf(squash(x.name)) === 0); });
+        mark(x, near.map(function (l) { return l.s; }));
+      });
     }
     save();
     function save() { try { sessionStorage.setItem(STORE, JSON.stringify(items)); } catch (e) { /* 저장 못 해도 계속 */ } }
-    function json() { return JSON.stringify({ app: 'reviewmate', version: 1, items: items }, null, 1); }
+    function json() { return JSON.stringify({ app: 'reviewmate', version: 2, auto: 1, items: items }, null, 1); }
 
     /* 작은 안내 창 */
     var P = document.createElement('div'); P.id = 'reviewmate-panel';
@@ -173,26 +200,29 @@
     var BTN = 'display:block;width:100%;margin-top:8px;padding:12px;border:0;border-radius:10px;font:600 15px/1.3 inherit;font-family:inherit;cursor:pointer;';
     var title = el('div', '', 'font-weight:700;font-size:17px'), list = el('div', '', 'margin:8px 0;font-size:14px;color:#4b5563'), msg = el('div', '', 'margin-top:8px;font-size:14px;color:#0b6b4f');
     function draw() {
-      title.textContent = '상품 ' + items.length + '개를 모았어요';
+      var wait = items.filter(function (x) { return x.coming; }).length, n = items.length - wait;
+      title.textContent = '상품 ' + n + '개를 모았어요';
+      go.textContent = PHONE ? n + '개 보내고 초안 쓰기' : '리뷰메이트로 보내기'; go.style.display = PHONE && !n ? 'none' : 'block';
       list.textContent = '';
-      items.slice(-6).forEach(function (x) { list.appendChild(el('div', x.name + ((x.features || []).length ? ' (상세 있음)' : ''), 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis')); });
+      items.filter(function (x) { return !x.coming; }).slice(-6).forEach(function (x) { list.appendChild(el('div', x.name + ((x.features || []).length ? ' (상세 있음)' : ''), 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis')); });
+      if (wait) list.appendChild(el('div', '아직 오는 중인 ' + wait + '개는 받은 뒤에 넣어요.', 'margin-top:6px;color:#6b7280'));
       if (!items.length) list.textContent = '이 화면에서는 상품을 찾지 못했어요. 주문목록이나 상품 페이지가 다 열린 뒤에 다시 눌러 주세요.';
     }
     function copy() {
-      var ta = document.createElement('textarea'); ta.value = json(); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0'; document.body.appendChild(ta); ta.select();
+      var ta = document.createElement('textarea'); ta.value = json(); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0'; document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, ta.value.length);
       var ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
       ta.remove();
-      if (!ok && navigator.clipboard) navigator.clipboard.writeText(json());
-      msg.textContent = '복사했어요. 리뷰메이트의 상품 추가 화면에 붙여 넣어 주세요.';
+      if (!ok && navigator.clipboard) navigator.clipboard.writeText(json()).catch(function () { if (/^복사했어요/.test(msg.textContent)) msg.textContent = '복사하지 못했어요. 버튼을 한 번 더 눌러 주세요.'; });
+      msg.textContent = '복사했어요. 리뷰메이트에서 "담은 상품 넣기"를 누르거나 붙여 넣어 주세요.';
     }
     function send() {
       copy();
       if (!/^https?:/.test(APP_URL)) return;
-      var w = window.open(APP_URL + '#add', 'reviewmate');
+      var w = window.open(APP_URL + '#take', 'reviewmate');
       if (!w) { msg.textContent = '새 창이 막혔어요. 복사는 됐으니 리뷰메이트에 붙여 넣어 주세요.'; return; }
       // 번호를 붙여 두 번 도착해도 앱이 한 번만 받게 한다. 앱이 이미 열려 있어 준비 신호가 없으면 먼저 보낸다.
       var id = Date.now() + '-' + Math.random().toString(36).slice(2), tries = 0;
-      var post = function () { w.postMessage({ type: 'reviewmate:items', items: items, id: id }, APP_ORIGIN); };
+      var post = function () { w.postMessage({ type: 'reviewmate:items', items: items, id: id, auto: 1 }, APP_ORIGIN); };
       var timer = setInterval(function () { if (w.closed || ++tries > 10) clearInterval(timer); else post(); }, 1500);
       window.addEventListener('message', function on(e) {
         if (e.origin !== APP_ORIGIN || !e.data) return;
@@ -200,6 +230,7 @@
         if (e.data.type === 'reviewmate:done' && (!e.data.id || e.data.id === id)) { clearInterval(timer); window.removeEventListener('message', on); msg.textContent = '리뷰메이트로 보냈어요.'; }
       });
     }
+    /* PC에서만 */
     async function readDetails() {
       var todo = items.filter(function (x) { return x.url && !(x.features || []).length; }).slice(0, 20), done = 0;
       if (!todo.length) { msg.textContent = '더 읽을 상세정보가 없어요.'; return; }
@@ -220,9 +251,12 @@
       }
       msg.textContent = '상세정보 ' + done + '개를 읽었어요.';
     }
+    /* PC에서만 끝 */
     P.appendChild(title); P.appendChild(list);
-    P.appendChild(el('button', '리뷰메이트로 보내기', BTN + 'background:#0b6b4f;color:#fff', send));
+    var go = el('button', '', BTN + 'background:#0b6b4f;color:#fff', send); P.appendChild(go);
+    /* PC에서만 */
     if (!isDetail) P.appendChild(el('button', '상세정보 포함 추출', BTN + 'background:#e8f2ee;color:#0b6b4f', readDetails));
+    /* PC에서만 끝 */
     P.appendChild(el('button', '복사만 하기', BTN + 'background:#eef0f2;color:#1b1f24', copy));
     P.appendChild(msg);
     var foot = el('div', '', 'display:flex;gap:16px;margin-top:12px;font-size:14px');
@@ -232,9 +266,12 @@
     return items;
   }
 
-  RM.extractor = {
-    fn: reviewmateExtractor,
-    script: (url, origin) => '(' + reviewmateExtractor.toString() + ')(' + JSON.stringify(url) + ',' + JSON.stringify(origin) + ');',
-    bookmarklet: (url, origin) => 'javascript:' + encodeURIComponent('(' + reviewmateExtractor.toString() + ')(' + JSON.stringify(url) + ',' + JSON.stringify(origin) + ');void 0;'),
-  };
+  /* 북마크에 넣을 글자를 줄인다: 설명과 들여쓰기를 빼고, 휴대폰용에서는 상품 페이지를 이어서 읽는 부분도 뺀다 */
+  function code(url, origin, phone) {
+    let s = reviewmateExtractor.toString().replace(/\r/g, '');
+    if (phone) s = s.replace(/\/\* PC에서만 \*\/[\s\S]*?\/\* PC에서만 끝 \*\//g, '');
+    s = s.split('\n').map((l) => l.trim().replace(/^\/\*.*\*\/$/, '').replace(/^\/\/.*$/, '').replace(/\s\/\/ [^'"`]*$/, '')).filter(Boolean).join('\n');
+    return '(' + s + ')(' + [url, origin, !!phone].map((x) => JSON.stringify(x)).join(',') + ');';
+  }
+  RM.extractor = { fn: reviewmateExtractor, script: code, bookmarklet: (url, origin, phone) => 'javascript:' + encodeURIComponent(code(url, origin, phone) + 'void 0;') };
 })(typeof window !== 'undefined' ? window : globalThis);

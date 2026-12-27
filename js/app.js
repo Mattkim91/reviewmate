@@ -3,7 +3,7 @@
   'use strict';
   const { engine: E, request: Q, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -13,7 +13,7 @@
 
   /* ================= 저장 ================= */
   const EMPTY_EXP = { text: '', reason: '', period: '', place: '', rating: 0, mode: 'buy', repurchase: '' };
-  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, profile: { home: '', care: [] }, wiz: '', seeded: false, lastIn: 0, alarm: { day: 0, time: '20:00' } });
+  const DEFAULTS = () => ({ v: 1, products: [], history: [], templates: [], settings: { length: 'detail', tone: 'friendly', checkpoints: true, points: 0, customMin: 700, customMax: 900 }, profile: { home: '', care: [] }, wiz: '', seeded: false, lastIn: 0, mark: false, alarm: { day: 0, time: '20:00' } });
   let S = load();
   let aiCfg = loadAi();
 
@@ -152,6 +152,40 @@
     return h('details.facts', h('summary', '찾아 넣은 상세정보 ' + p.facts.length + '개'), h('ul', p.facts.map((f) => h('li', h('span.grow', f.text), h('a.link', { href: f.url, target: '_blank', rel: 'noopener noreferrer' }, '출처'), h('button.link', { type: 'button', 'aria-label': f.text + ' 빼기', onclick: () => dropFact(p, f) }, '빼기')))));
   }
 
+  /* ================= 쿠팡 북마크에서 온 상품: 넣고 초안까지 ================= */
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1), PHONE = IOS || /Android/.test(navigator.userAgent);
+  const MARK = '주문담기'; // 휴대폰 북마크 이름
+  let taking = false;
+  // 북마크가 앱을 열면 먼저 여기로 온다. 상품은 메시지로 오고, 설치한 앱이 대신 열려 끊기면 복사해 둔 것을 붙여 넣는다
+  function startTake() { history.replaceState(history.state, '', '#queue'); taking = true; ui.tab = 'wait'; ui.open = null; render(); window.scrollTo(0, 0); hello(); }
+  function takeCard() {
+    return h('div.card.stack', { id: 'taking' }, h('h2', window.opener ? '쿠팡에서 보낸 상품을 받고 있어요' : '쿠팡에서 담은 상품을 넣어 주세요'),
+      h('p', window.opener ? '잠시 기다려도 그대로면 아래 버튼을 눌러 주세요.' : '아래 버튼을 누르면 상품을 넣고 초안까지 써 둘게요. 붙여넣기를 허용할지 물으면 허용해 주세요.'),
+      h('div.row.wrap', h('button.btn.main', { type: 'button', onclick: pasteTake }, '담은 상품 넣기'), h('button.btn', { type: 'button', onclick: () => { taking = false; render(); } }, '닫기')));
+  }
+  async function pasteTake() {
+    let t = ''; try { t = await navigator.clipboard.readText(); } catch (e) { taking = false; ui.incoming = []; ui.add = 'paste'; nav('add'); toast('여기를 길게 눌러 붙여 넣어 주세요.'); return; }
+    let j = null; try { j = JSON.parse(t); } catch (e) { /* 다른 글자 */ }
+    if (!j || j.app !== 'reviewmate' || !Array.isArray(j.items)) { toast('담은 상품이 없어요. 쿠팡 주문목록에서 북마크를 다시 눌러 주세요.'); return; }
+    takeItems(j.items);
+  }
+  async function takeItems(items) {
+    const all = items.filter((x) => x && typeof x === 'object').slice(0, 200), coming = all.filter((x) => x.coming).length, list = all.filter((x) => !x.coming).map((x) => I.normalize(x)).filter((p) => p.name.length > 1);
+    if (!all.length) return false;
+    taking = false; ui.incoming = []; ui.tab = 'wait'; ui.open = null; nav('queue'); render();
+    for (let i = 0; bulk && i < 600; i++) await new Promise((ok) => setTimeout(ok, 200)); // 앞서 쓰던 초안이 끝난 뒤에 넣는다
+    const later = coming ? ' 아직 오는 중인 ' + coming + '개는 뺐어요.' : '', look = (p) => JSON.stringify([p.features, p.option, p.color, p.volume, p.price, p.origin, p.usage, p.brand]);
+    const was = new Map(S.products.map((p) => [p.id, look(p)])), a = addProducts(list); if (PHONE) S.mark = true; S.lastIn = Date.now(); save();
+    for (const id of a.ids) { const p = find(id); if (p && was.has(id) && was.get(id) !== look(p)) await freshen(p); } // 상세정보가 더해진 상품은 초안도 맞춘다
+    await afterTake(a, (a.added ? '새 상품 ' + a.added + '개를 넣었어요.' : list.length ? '새로 넣을 상품이 없어요. 모두 이미 목록에 있어요.' : '새로 넣을 상품이 없어요.') + later);
+    return true;
+  }
+  async function afterTake(a, msg) {
+    const fresh = [...new Set(a.ids)].map(find).filter((p) => p && p.status === 'wait' && !p.draft);
+    render(); if (fresh.length && handsFree()) await runBulk(msg, true); else toast(msg);
+    if (fresh.length && route().name === 'queue' && !ui.open) { ui.open = fresh[0].id; render(); }
+  }
+
   /* ================= 캡처만 주면 목록과 초안까지 ================= */
   let intake = null;
   async function takeShots(files) {
@@ -169,10 +203,8 @@
       addCaps(imgs); ui.add = 'capture'; if (r && r.singles.length) { ui.caps.one = imgs.length === 1; ui.caps.forms = r.singles.map((x) => x.item); } nav('add');
       toast(r ? '주문목록이 아닌 것 같아요. 읽은 내용을 확인하고 넣어 주세요.' : why); return;
     }
-    const a = addProducts(r.items), fresh = a.ids.map(find).filter((p) => p && p.status === 'wait' && !p.draft);
-    const msg = why + (a.added ? '새 상품 ' + a.added + '개를 넣었어요.' : '새로 넣을 상품이 없어요. 모두 이미 목록에 있어요.') + (r.singles.length ? ' 목록이 아닌 캡처 ' + r.singles.length + '장은 뺐어요.' : '');
-    render(); if (fresh.length && handsFree()) await runBulk(msg, true); else toast(msg);
-    if (fresh.length && route().name === 'queue' && !ui.open) { ui.open = fresh[0].id; render(); }
+    const a = addProducts(r.items);
+    await afterTake(a, why + (a.added ? '새 상품 ' + a.added + '개를 넣었어요.' : '새로 넣을 상품이 없어요. 모두 이미 목록에 있어요.') + (r.singles.length ? ' 목록이 아닌 캡처 ' + r.singles.length + '장은 뺐어요.' : ''));
   }
   // 휴대폰의 공유 메뉴로 받은 캡처
   async function takeShared() {
@@ -188,12 +220,14 @@
   }
   const shotInput = () => h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: (e) => { const f = Array.from(e.target.files); e.target.value = ''; takeShots(f); } });
   function intakeCard() {
+    if (taking) return takeCard();
     if (intake) return h('div.card.stack', h('span', '캡처 ' + intake.n + '장에서 상품을 찾고 있어요'), h('div.bar', { id: 'intake' }, h('i')));
     const days = S.lastIn ? Math.floor((Date.now() - S.lastIn) / 86400000) : -1; if (bulk || ui.tab !== 'wait' || (days >= 0 && days < 7)) return false;
     const inp = shotInput();
-    return h('div.card.stack', inp, h('h2', days < 0 ? '주문목록 캡처만 올려 주세요' : '주문을 가져온 지 ' + days + '일 됐어요'),
-      h('p', '쿠팡 주문목록을 캡처해서 올리면 상품을 찾아 초안까지 써 둘게요.'),
-      h('div.row.wrap', h('button.btn.main', { type: 'button', onclick: () => inp.click() }, '주문목록 캡처 올리기'), h('a.btn', { href: ORDER_URL, target: '_blank', rel: 'noopener noreferrer' }, '쿠팡 주문목록 열기')));
+    const how = () => { ui.add = 'coupang'; nav('add'); }, set = PHONE && S.mark;
+    return h('div.card.stack', inp, h('h2', days < 0 ? '쿠팡 주문을 가져와 주세요' : '주문을 가져온 지 ' + days + '일 됐어요'),
+      h('p', set ? (IOS ? 'Safari' : 'Chrome') + '로 쿠팡 주문목록을 열고 "' + MARK + '"를 누르면 초안까지 써 둘게요.' : '쿠팡 주문목록에서 북마크를 누르면 상품을 가져와 초안까지 써 둘게요. 북마크는 처음 한 번만 넣으면 돼요.'),
+      h('div.row.wrap', h('button.btn.main', { type: 'button', onclick: how }, set ? '가져오는 방법 보기' : '북마크 넣기'), h('button.btn', { type: 'button', onclick: () => inp.click() }, '캡처로 올리기')));
   }
 
   let bulk = null;
@@ -279,7 +313,7 @@
     document.title = PAGES[r.name] + ' - 리뷰메이트';
     if (key !== lastRoute) { window.scrollTo(0, 0); if (lastRoute) v.focus({ preventScroll: true }); } else window.scrollTo(0, y);
     lastRoute = key;
-    if (r.name === 'add') hello();
+    if (r.name === 'add' || taking) hello();
   }
   function drawNav(name) {
     const n = waiting().length;
@@ -520,10 +554,27 @@
   function receive(items) { ui.incoming = items.slice(0, 200).map((x) => I.normalize(x || {})).filter((p) => p.name.length > 1); nav('add'); return ui.incoming.length; }
 
   const appUrl = () => location.href.split('#')[0];
+  function phoneGuide(url, org) {
+    const q = (t) => h('b', t), li = (...x) => h('li', ...x), app = IOS ? 'Safari' : 'Chrome';
+    const setup = h('div.card.stack', h('h2', '처음 한 번: 북마크 넣기'),
+      h('ol.how', IOS
+        ? [li('아래 버튼으로 코드를 복사해요.'), li('Safari에서 아무 사이트나 열고 공유 버튼을 눌러 ', q('책갈피 추가'), '로 저장해요.'), li('책갈피 목록에서 ', q('편집'), '을 누르고 방금 저장한 것을 골라요.'), li('이름은 ', q(MARK), '로 바꾸고, 주소는 모두 지운 뒤 붙여 넣어요.')]
+        : [li('아래 버튼으로 코드를 복사해요.'), li('Chrome에서 아무 사이트나 열고 점 세 개를 누른 뒤 ', q('별 모양'), '을 눌러요.'), li('점 세 개의 ', q('북마크'), '에서 방금 넣은 것 옆의 점 세 개를 누르고 ', q('수정'), '을 골라요.'), li('이름은 ', q(MARK), '로 바꾸고, URL은 모두 지운 뒤 붙여 넣어요.')]),
+      copyBtn('북마크 코드 복사', () => X.bookmarklet(url, org, true), '코드를 복사했어요. 북마크의 주소 칸에 붙여 넣어 주세요.', '.main.full'));
+    const use = h('div.card.stack', h('h2', '가져올 때마다'),
+      h('ol.how', li(app + '에서 쿠팡에 로그인하고 주문목록을 열어요. 쿠팡 앱이 대신 열리면 아래 주소를 복사해 주소창에 붙여 넣어요.'),
+        IOS ? li('책갈피에서 ', q(MARK), '를 눌러요.') : li('주소창에 ', q(MARK), '라고 치고, 아래에 나온 ', q(MARK), '를 눌러요. 북마크 메뉴에서 누르면 동작하지 않아요.'),
+        li('화면 아래에 뜬 ', q('보내고 초안 쓰기'), '를 눌러요.')),
+      h('div.row.wrap', copyBtn('주문목록 주소 복사', () => ORDER_URL, '주소를 복사했어요. ' + app + ' 주소창에 붙여 넣어 주세요.'), h('button.btn.small', { type: 'button', onclick: pasteTake }, '담은 상품 넣기')),
+      h('p.sub', IOS ? '홈 화면에 설치한 앱을 쓰면 쿠팡 화면에서 "복사만 하기"를 누른 뒤, 이 앱에서 "담은 상품 넣기"를 눌러 주세요.' : '앱이 열렸는데 상품이 없으면 "담은 상품 넣기"를 눌러 주세요.'));
+    const shot = h('div.card.stack', h('h2', '북마크가 안 될 때'), h('p', '쿠팡 주문목록을 캡처해서 올려도 초안까지 써 둬요.'), h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'capture'; render(); } }, '캡처 올리기'), h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'paste'; render(); } }, '붙여넣기')));
+    return S.mark ? [use, setup, shot] : [setup, use, shot];
+  }
   const ADDERS = {
     coupang() {
       const url = appUrl(), org = location.origin;
-      const phone = h('div.card.stack', h('h2', '휴대폰에서 가져오기'), h('p', '쿠팡 주문목록을 캡처해서 올리는 방법이 가장 쉬워요. 안드로이드에 앱으로 설치했으면 캡처한 뒤 공유 버튼을 누르고 리뷰메이트를 고르면 돼요.'),
+      if (PHONE) return h('div.stack', phoneGuide(url, org));
+      const phone = h('div.card.stack', h('h2', '휴대폰에서 가져오기'), h('p', '휴대폰에서 이 앱을 열면 휴대폰 북마크를 넣는 방법이 나와요. 쿠팡 주문목록을 캡처해서 올려도 돼요.'),
         h('div.row.wrap', h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'capture'; render(); } }, '캡처 올리기'), h('button.btn.small', { type: 'button', onclick: () => { ui.add = 'paste'; render(); } }, '붙여넣기')));
       const touch = matchMedia('(max-width: 999px)').matches;
       return h('div.stack', touch && phone,
@@ -603,7 +654,8 @@
     const ok = /^https:\/\/([a-z0-9-]+\.)*coupang\.com$/.test(e.origin) || (e.origin === location.origin && /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && e.source !== window);
     if (!ok || !e.data || e.data.type !== 'reviewmate:items' || !Array.isArray(e.data.items)) return;
     const key = String(e.data.id || JSON.stringify(e.data.items)), again = key === got.key && (e.data.id || Date.now() - got.at < 10000);
-    if (!again && !receive(e.data.items)) return;
+    // 새 북마크(auto)는 묻지 않고 초안까지 이어 쓴다. 예전 북마크는 지금처럼 고른 뒤에 넣는다
+    if (!again) { if (e.data.auto ? !e.data.items.length : !receive(e.data.items)) return; if (e.data.auto) takeItems(e.data.items); }
     got = { key, at: Date.now() };
     if (e.source) e.source.postMessage({ type: 'reviewmate:done', id: e.data.id }, e.origin);
   });
@@ -763,7 +815,7 @@
   function alarmPlan() {
     const [hh, mm] = S.alarm.time.split(':').map(Number), d = new Date(); d.setHours(hh, mm, 0, 0); d.setDate(d.getDate() + ((S.alarm.day - d.getDay() + 7) % 7)); if (d <= new Date()) d.setDate(d.getDate() + 7);
     const f = (x) => x.getFullYear() + String(x.getMonth() + 1).padStart(2, '0') + String(x.getDate()).padStart(2, '0') + 'T' + String(x.getHours()).padStart(2, '0') + String(x.getMinutes()).padStart(2, '0') + '00';
-    return { from: f(d), to: f(new Date(+d + 600000)), rule: 'FREQ=WEEKLY;BYDAY=' + ICAL[S.alarm.day], title: '쿠팡 주문목록 캡처해서 리뷰메이트로 공유', note: appUrl() };
+    return { from: f(d), to: f(new Date(+d + 600000)), rule: 'FREQ=WEEKLY;BYDAY=' + ICAL[S.alarm.day], title: '쿠팡 주문목록 리뷰메이트로 가져오기', note: appUrl() };
   }
   function icsText(a) {
     const safe = (t) => t.replace(/[\\;,]/g, '\\$&');
@@ -772,7 +824,7 @@
   function alarmForm() {
     const google = () => { const a = alarmPlan(); return 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent(a.title) + '&dates=' + a.from + '/' + a.to + '&recur=' + encodeURIComponent('RRULE:' + a.rule) + '&details=' + encodeURIComponent(a.note) + '&ctz=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone); };
     const link = h('a.btn', { href: google(), target: '_blank', rel: 'noopener noreferrer' }, '구글 캘린더에 넣기'), set = (k, v) => { S.alarm[k] = v; save(); link.href = google(); };
-    return h('div.card.stack', h('p', '매주 정한 시간에 휴대폰 캘린더가 알려 줘요. 알림을 보고 쿠팡 주문목록을 캡처해 공유하면 나머지는 앱이 이어서 해요.'),
+    return h('div.card.stack', h('p', '매주 정한 시간에 휴대폰 캘린더가 알려 줘요. 알림을 보고 쿠팡 주문목록을 가져오면 나머지는 앱이 이어서 해요.'),
       seg(DAYS, String(S.alarm.day), (k) => set('day', +k), '알림 요일'),
       h('label.f', h('span', '시간'), h('input', { type: 'time', value: S.alarm.time, onchange: (e) => { if (/^\d{2}:\d{2}$/.test(e.target.value)) set('time', e.target.value); } })),
       h('div.row.wrap', link, h('button.btn', { type: 'button', onclick: () => { const u = URL.createObjectURL(new Blob([icsText(alarmPlan())], { type: 'text/calendar' })), a = h('a', { href: u, download: '리뷰메이트_주간알림.ics' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 5000); toast('일정 파일을 만들었어요. 파일을 열어 캘린더에 저장해 주세요.'); } }, '일정 파일로 받기')));
@@ -816,7 +868,7 @@
       leaving = Date.now(); history.pushState({ top: 1 }, ''); toast('뒤로 가기를 한 번 더 누르면 앱이 닫혀요.');
     }
   });
-  window.addEventListener('hashchange', () => { if (location.hash === '#shared') takeShared(); else if (!U.sheetOpen()) render(); });
+  window.addEventListener('hashchange', () => { if (location.hash === '#shared') takeShared(); else if (location.hash === '#take') startTake(); else if (!U.sheetOpen()) render(); });
   document.addEventListener('pointerdown', () => { if (!base) { base = true; if (history.length <= 2 || matchMedia('(display-mode: standalone)').matches) { history.replaceState({ base: 1 }, ''); history.pushState({ top: 1 }, ''); } } }, { capture: true });
   window.addEventListener('storage', (e) => { if (e.key === KEY && !ui.edit.size) { S = load(); if (!/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName)) render(); } if (e.key === AI_KEY) aiCfg = loadAi(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && returning) { const p = find(returning); returning = null; if (p && p.status === 'wait' && !U.sheetOpen()) setTimeout(() => afterApprove(p), 300); } });
@@ -824,8 +876,9 @@
 
   if (!S.seeded) { S.seeded = true; if (!S.products.length) addSamples(); save(); }
   const renewed = renewOld(), news = renewed ? '초안 ' + renewed + '건을 새 문장으로 바꿨어요.' : '';
-  render();
+  if (location.hash !== '#take') render();
   if (location.hash === '#shared') takeShared();
+  else if (location.hash === '#take') startTake();
   else if (route().name === 'queue' && handsFree() && waiting().some((p) => !p.draft)) runBulk(news, true); // 열자마자 검토할 수 있게
   else if (news) toast(news);
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
