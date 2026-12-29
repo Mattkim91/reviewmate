@@ -101,7 +101,6 @@
     if (/%/.test(o.volume || '')) o.volume = '';
     if (!o.volume) { const v = (o.option || '').match(VOL) || (o.name || '').match(VOL); if (v) o.volume = [...new Set(v.map(clean))].slice(0, 3).join(' '); }
     const p = normalize(o);
-    p.type = p.type || RM.engine.detectType(p);
     return p;
   }
 

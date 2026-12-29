@@ -3,7 +3,7 @@
   'use strict';
   const { engine: E, request: Q, kb, ko, importer: I, ai: AI, extractor: X, ui: U } = RM;
   const { h, icon, toast, sheet, closeSheet, confirmSheet } = U;
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   const KEY = 'reviewmate.v1', AI_KEY = 'reviewmate.ai';
   const ORDER_URL = 'https://mc.coupang.com/ssr/desktop/order/list', REVIEW_URL = 'https://my.coupang.com/productreview/reviewable';
   const $ = (id) => document.getElementById(id);
@@ -85,19 +85,19 @@
   const snap = (p, all) => JSON.stringify(Object.assign({ draft: p.draft, mods: p.mods, seed: p.seed }, all && { exp: p.exp, settings: p.settings }));
   function remember(p, s) { const u = undo.get(p.id) || []; u.push(s); undo.set(p.id, u.slice(-10)); }
   // keep: 쓰던 문장을 되도록 그대로 두고 고친다(이미 읽은 글이 덜 바뀐다)
-  function localDraft(p, avoid, keep) {
-    const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid, keep: new Set((keep && p.draft && p.draft.keys) || []), profile: S.profile });
+  function localDraft(p, keep) {
+    const o = E.generate({ product: p, exp: p.exp, settings: settingsOf(p), mods: p.mods || {}, seed: p.seed || 0, avoid: E.usedIn(S.products, p, !keep), keep: new Set((keep && p.draft && p.draft.keys) || []), profile: S.profile });
     return { draft: { titles: o.titles, pick: 0, body: o.body, mode: o.mode, min: o.min, max: o.max, notes: o.notes, keys: o.keys, by: 'app', v: kb.VER, at: Date.now() }, keys: o.keys };
   }
   // 예전 문장으로 쓴 초안을 새 문장으로 바꾼다. 직접 고친 글, AI가 쓴 글, 이미 복사한 글은 그대로 둔다
   function renewOld() {
-    const old = waiting().filter((p) => p.draft && p.draft.by === 'app' && !p.draft.edited && !p.approvedAt && (p.draft.v || 1) < kb.VER), avoid = new Set();
-    old.forEach((p) => { const mine = p.draft.myTitle, o = localDraft(p, avoid); remember(p, snap(p)); p.draft = o.draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine; o.keys.forEach((k) => avoid.add(k)); });
+    const old = waiting().filter((p) => p.draft && p.draft.by === 'app' && !p.draft.edited && !p.approvedAt && (p.draft.v || 1) < kb.VER); old.forEach((p) => { delete p.draft.keys; });
+    old.forEach((p) => { const mine = p.draft.myTitle, o = localDraft(p); remember(p, snap(p)); p.draft = o.draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine; });
     if (old.length) save(); return old.length;
   }
-  async function writeDraft(p, { avoid, rewrite, quiet, keep, request, before } = {}) {
+  async function writeDraft(p, { rewrite, quiet, keep, request, before } = {}) {
     if (p.draft) remember(p, before || snap(p));
-    const mine = p.draft && p.draft.myTitle, local = localDraft(p, avoid, keep), cfg = aiOn();
+    const mine = p.draft && p.draft.myTitle, local = localDraft(p, keep), cfg = aiOn();
     let failed = '';
     if (cfg) {
       busy.add(p.id); refresh(p.id);
@@ -113,12 +113,15 @@
     if (mine) { p.draft.titles[p.draft.pick] = mine; p.draft.myTitle = mine; }
     delete p.approvedAt; save();
     if (failed && !quiet) toast(failed + ' 이번에는 앱 엔진으로 썼어요.');
-    return { keys: local.keys, failed };
+    return { failed };
   }
   function undoDraft(p) { const u = undo.get(p.id) || [], o = u.pop(); if (!o) return false; const v = JSON.parse(o); p.draft = v.draft; p.mods = v.mods; p.seed = v.seed; if (v.exp) { p.exp = v.exp; p.settings = v.settings; } save(); return true; }
   const OMIT_NAME = { price: '가격', date: '주문 날짜', again: '다시 주문한 사실', option: '옵션과 용량', label: '원산지와 주의사항', feat: '상품 설명에 적힌 특징', home: '함께 사는 사람', care: '물건을 고르는 기준' };
   const titleOf = (p) => (p.draft ? p.draft.titles[p.draft.pick] || '' : '');
-  const evalOf = (p) => E.evaluate({ product: p, exp: p.exp, settings: settingsOf(p), title: titleOf(p), body: p.draft.body, mode: p.draft.mode });
+  // 문장이 겹치는지 견줄 다른 글: 다른 초안과 보관함. 한 번 나눈 글은 기억해 둔다
+  const cutUp = new Map(), keysOf = (body) => { if (!cutUp.has(body)) { if (cutUp.size > 900) cutUp.clear(); cutUp.set(body, E.sentKeys(body)); } return cutUp.get(body); };
+  const othersOf = (p) => { const l = S.products.filter((x) => x.id !== p.id && x.draft), has = new Set(l.map((x) => x.id)); return l.map((x) => ({ name: x.name, keys: keysOf(x.draft.body) })).concat(S.history.filter((x) => x.pid !== p.id && !has.has(x.pid)).map((x) => ({ name: x.name, keys: keysOf(x.body) }))); };
+  const evalOf = (p) => E.evaluate({ product: p, exp: p.exp, settings: settingsOf(p), title: titleOf(p), body: p.draft.body, mode: p.draft.mode, others: othersOf(p) });
   const oneLine = (d) => d.mode === 'one';
   function lengthOk(d) { const n = ko.len(oneLine(d) ? d.body.split('\n')[0] : d.body); return n >= d.min && n <= d.max; }
 
@@ -154,6 +157,7 @@
 
   /* ================= 쿠팡 북마크에서 온 상품: 넣고 초안까지 ================= */
   const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1), PHONE = IOS || /Android/.test(navigator.userAgent);
+  const WIDE = matchMedia('(min-width: 1000px)'); WIDE.addEventListener('change', () => { if (!U.sheetOpen()) render(); });
   const MARK = '주문담기'; // 휴대폰 북마크 이름
   let taking = false;
   // 북마크가 앱을 열면 먼저 여기로 온다. 상품은 메시지로 오고, 설치한 앱이 대신 열려 끊기면 복사해 둔 것을 붙여 넣는다
@@ -234,13 +238,13 @@
   // auto: 상품을 넣자마자 스스로 쓰는 경우. AI 요금이 한꺼번에 나가지 않게 한 번에 쓰는 수를 정해 둔다
   async function runBulk(intro, auto) {
     const ai = !!aiOn(), all = waiting().filter((p) => !p.draft), targets = auto === true && ai ? all.slice(0, AUTO_MAX) : all; if (!targets.length || bulk) return;
-    const avoid = new Set(); let failed = 0, found = 0, next = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
+    let failed = 0, found = 0, next = 0; bulk = { i: 0, n: targets.length, stop: false }; render();
     let lock = null; if (ai && navigator.wakeLock) try { lock = await navigator.wakeLock.request('screen'); } catch (e) { /* 화면이 꺼져도 다음에 이어서 쓴다 */ }
     const one = async () => {
       while (next < targets.length && !bulk.stop) {
         const p = targets[next++];
         if (await findDetails(p)) found++;
-        const r = await writeDraft(p, { avoid, quiet: true }); r.keys.forEach((k) => avoid.add(k)); if (r.failed) failed++;
+        const r = await writeDraft(p, { quiet: true }); if (r.failed) failed++;
         bulk.i++; const b = document.querySelector('#bulkbar i'), t = $('bulktext'); if (b) b.style.width = (bulk.i / bulk.n) * 100 + '%'; if (t) t.textContent = bulk.i + ' / ' + bulk.n + ' 작성 중';
         await new Promise((ok) => setTimeout(ok, 40));
       }
@@ -302,7 +306,7 @@
   function copyBtn(label, get, msg, cls) { return h('button.btn' + (cls || '.small'), { type: 'button', onclick: async () => { const t = get(); (await U.copy(t)) ? toast(msg) : showManualCopy(t); } }, label); }
 
   /* ================= 이동 ================= */
-  const ui = { open: null, tab: 'wait', add: 'coupang', lib: 'history', q: '', full: new Set(), edit: new Set(), incoming: [], caps: null, back: '' };
+  const ui = { open: null, tab: 'wait', add: 'coupang', lib: 'history', q: '', fold: new Set(), titles: new Set(), kind: null, edit: new Set(), incoming: [], caps: null, back: '' };
   const PAGES = { queue: '승인 대기', add: '상품 추가', write: '리뷰 작성', library: '보관함', settings: '설정' };
   function route() { const [name, sub] = location.hash.slice(1).split('/'); return { name: PAGES[name] ? name : 'queue', sub: sub || '' }; }
   function nav(to) { if (location.hash === '#' + to) render(); else location.hash = to; }
@@ -328,27 +332,27 @@
   const seg = (list, cur, pick, label) => { const box = h('div.seg', { role: 'group', 'aria-label': label }); Object.entries(list).forEach(([k, t]) => box.append(h('button', { type: 'button', 'aria-pressed': String(k === cur), onclick: (e) => { box.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === e.currentTarget))); pick(k); } }, t))); return box; };
 
   /* ================= 초안 편집(대기함과 4단계에서 함께 씀) ================= */
-  function draftEditor(p, onChange) {
+  function draftEditor(p, mid) {
     const d = p.draft, name = 't' + uid(), meta = h('div.meta.row.between'); let timer;
     const drawMeta = () => {
       const n = ko.len(d.body), ok = lengthOk(d), ev = evalOf(p);
       meta.replaceChildren(h('div', h('div.num', '공백 포함 ', h('span' + (ok ? '' : '.bad'), n2(n) + '자')), h('div.sub.num', oneLine(d) ? '첫 줄 ' + ko.len(d.body.split('\n')[0]) + ' / 30자' : '목표 ' + n2(d.min) + '~' + n2(d.max) + '자')),
         h('button.link.strong', { type: 'button', onclick: () => scoreSheet(p) }, '자체 점검 ' + ev.score + '점'));
-      if (onChange) onChange(ev);
     };
-    const titles = h('div', { role: 'radiogroup', 'aria-label': '추천 제목' }, d.titles.map((t, i) => h('label.pick', h('input', { type: 'radio', name, checked: d.pick === i, onchange: () => { d.pick = i; save(); drawMeta(); } }), h('span.grow', t))));
+    const small = !!mid && !ui.titles.has(p.id);
+    const titles = small ? h('p.title1', titleOf(p)) : h('div', { role: 'radiogroup', 'aria-label': '추천 제목' }, d.titles.map((t, i) => h('label.pick', h('input', { type: 'radio', name, checked: d.pick === i, onchange: () => { d.pick = i; save(); drawMeta(); } }), h('span.grow', t))));
     const editing = ui.edit.has(p.id), bodyBox = h('div.stack');
     if (editing) {
       bodyBox.append(U.grow(h('textarea.edit', { 'aria-label': '리뷰 본문', spellcheck: 'false', value: d.body, oninput: (e) => { d.body = e.target.value; d.edited = true; delete p.approvedAt; clearTimeout(timer); timer = setTimeout(() => { save(); drawMeta(); }, 150); }, onblur: () => { save(); drawMeta(); } })));
     } else {
-      const box = h('div.draft' + (ui.full.has(p.id) || d.body.length < 420 ? '' : '.clip'), d.body);
+      const box = h('div.draft' + (ui.fold.has(p.id) ? '.clip' : ''), d.body);
       bodyBox.append(box);
     }
     drawMeta();
     return h('div.stack', 
-      h('div', h('div.row.between', h('h3', '제목'), h('div.row', h('button.link', { type: 'button', onclick: () => editTitle(p) }, '고치기'), h('button.link', { type: 'button', onclick: async () => { (await U.copy(titleOf(p))) ? toast('제목을 복사했어요.') : showManualCopy(titleOf(p)); } }, '제목만 복사'))), titles),
+      h('div', h('div.row.between', h('h3', '제목'), h('div.row', mid && h('button.link', { type: 'button', onclick: () => { small ? ui.titles.add(p.id) : ui.titles.delete(p.id); refresh(p.id); } }, small ? '다른 제목' : '접기'), h('button.link', { type: 'button', onclick: () => editTitle(p) }, '고치기'), h('button.link', { type: 'button', onclick: async () => { (await U.copy(titleOf(p))) ? toast('제목을 복사했어요.') : showManualCopy(titleOf(p)); } }, '제목만 복사'))), titles), mid || false,
       h('div.row.between', h('h3', '본문'), h('div.row',
-        !editing && d.body.length >= 420 && h('button.link', { type: 'button', onclick: () => { ui.full.has(p.id) ? ui.full.delete(p.id) : ui.full.add(p.id); refresh(p.id); } }, ui.full.has(p.id) ? '접기' : '전체 보기'),
+        !editing && d.body.length >= 420 && h('button.link', { type: 'button', onclick: () => { ui.fold.has(p.id) ? ui.fold.delete(p.id) : ui.fold.add(p.id); refresh(p.id); } }, ui.fold.has(p.id) ? '전체 보기' : '접기'),
         h('button.link' + (editing ? '.strong' : ''), { type: 'button', onclick: () => { editing ? ui.edit.delete(p.id) : ui.edit.add(p.id); refresh(p.id); } }, editing ? '수정 끝내기' : '직접 수정'))),
       bodyBox, meta,
       (d.notes || []).filter((x) => !/직접 써 본/.test(x)).map((x) => h('p.sub', x)));
@@ -368,18 +372,34 @@
   function expField(p, rows, after) {
     const ta = h('textarea', { rows, 'aria-label': '직접 써 본 경험', placeholder: '예: 향이 은은하고 한 장으로도 잘 닦였어요', value: p.exp.text, oninput: (e) => { p.exp.text = e.target.value; save(); if (after) after(); } });
     U.grow(ta);
-    const chips = h('div.chips', kb.chipsFor(E.classify(p), E.detectType(p), p.name).slice(0, 8).map((c) => h('button.chip', { type: 'button', onclick: () => { if (ta.value.includes(c)) return; ta.value = [ta.value.trim(), c].filter(Boolean).join('\n'); ta.dispatchEvent(new Event('input', { bubbles: true })); } }, c)));
+    const chips = h('div.chips', E.chips(p).slice(0, 8).map((c) => h('button.chip', { type: 'button', onclick: () => { if (ta.value.includes(c)) return; ta.value = [ta.value.trim(), c].filter(Boolean).join('\n'); ta.dispatchEvent(new Event('input', { bubbles: true })); } }, c)));
     return h('div.stack', U.voice(ta, '사용 경험'), chips);
   }
 
   /* ================= 검토하면서 고치기 ================= */
   // 맞는 말만 눌러 넣는다. 앱이 먼저 넣어 두는 경험은 없다.
   function feelBox(p) {
-    const lines = Q.splitExp(p.exp.text), has = (c) => lines.some((x) => Q.same(x, c)), ready = kb.chipsFor(E.classify(p), E.detectType(p), p.name).slice(0, 8);
+    const lines = Q.splitExp(p.exp.text), has = (c) => lines.some((x) => Q.same(x, c)), ready = E.chips(p).slice(0, 8);
     const own = lines.filter((x) => !kb.OVERALL.concat(ready).some((c) => Q.same(c, x)));
     const chip = (c, short) => h('button.chip', { type: 'button', 'data-c': c, 'aria-label': short === true ? c : null, 'aria-pressed': String(has(c)), onclick: () => toggleFeel(p, c) }, short === true ? c.replace('전체적으로 ', '').replace('만족스러웠', '만족했') : c);
     return h('div.stack.feel', h('div', h('h3', '써 보니 어땠나요?'), h('p.sub', '맞는 말만 누르면 본문에 바로 들어가요. "만족했어요"를 누르면 추천하는 말도 함께 넣어요.')),
       h('div.chips.three', kb.OVERALL.map((c) => chip(c, true))), h('div.chips', own.concat(ready).map((c) => chip(c))));
+  }
+  /* 상품 종류를 알아보지 못했으면 한 번만 묻는다. 알아본 상품도 틀렸으면 여기에서 바꾼다 */
+  const KINDS = [['식품', 'food'], ['세제·청소용품', 'living', '-'], ['육아용품', 'kids'], ['가전', 'electronics'], ['패션', 'fashion'], ['화장품', 'beauty'], ['영양제', 'supplement'], ['도서·교육', 'books'], ['반려동물 용품', 'living', 'petgoods'], ['생활용품·기타', 'living', 'any']];
+  const unsure = (p) => p.status === 'wait' && !p.approvedAt && !E.look(p).sure;
+  function kindName(p) { const l = E.look(p); const mine = p.category && KINDS.find((x) => x[1] === p.category && x[2] === p.kind); return l.type || (mine && mine[0]) || (l.kind && l.kind !== RM.kinds.any ? l.kind.name : (l.kind ? KINDS[KINDS.length - 1] : KINDS.find((x) => x[1] === l.cat))[0]); }
+  function kindBox(p) {
+    const ask = unsure(p);
+    if (!ask && ui.kind !== p.id) return h('div.row.between.kind', h('p.sub', '상품 종류: ' + kindName(p)), h('button.link', { type: 'button', 'aria-label': '상품 종류 바꾸기', onclick: () => { ui.kind = p.id; refresh(p.id); const b = document.querySelector('.item[data-id="' + p.id + '"] .kind .chip'); if (b) b.focus({ preventScroll: true }); } }, '바꾸기'));
+    return h('div.stack.kind.ask-kind', h('div', h('h3', '어떤 상품인가요?'), h('p.sub', ask ? '상품명만으로는 알기 어려워요. 하나만 눌러 주시면 상품에 맞는 내용으로 다시 써요.' : '맞는 것을 누르면 그에 맞는 내용으로 다시 써요.')),
+      h('div.chips', KINDS.map((x) => h('button.chip', { type: 'button', onclick: () => pickKind(p, x[1], x[2]) }, x[0]))), !ask && h('button.link', { type: 'button', style: 'justify-self:start', onclick: () => { ui.kind = null; refresh(p.id); } }, '그대로 두기'));
+  }
+  async function pickKind(p, cat, kind) {
+    const was = { category: p.category, kind: p.kind }, l = E.look(p), had = !!p.draft;
+    p.category = cat; p.kind = kind || (l.sure && l.cat === cat ? '-' : undefined); ui.kind = null; save();
+    const ok = await freshen(p); refresh(p.id);
+    toast(ok ? '상품에 맞는 내용으로 다시 썼어요.' : had ? '종류를 바꿨어요. 직접 고친 글은 그대로 뒀어요. "새로 써 줘"라고 하면 바꿔 써요.' : '종류를 정했어요.', { label: '되돌리기', run: () => { if (ok) undoDraft(p); Object.assign(p, was); save(); refresh(p.id); } });
   }
   async function toggleFeel(p, c) {
     const lines = Q.splitExp(p.exp.text), on = lines.some((x) => Q.same(x, c)), before = snap(p, true), gone = on ? [c] : kb.OVERALL.includes(c) ? lines.filter((x) => kb.OVERALL.includes(x)) : [];
@@ -414,7 +434,7 @@
           remember(p, before);
           if (byHand(p)) { patchDraft(p, [c]); continue; }
           // AI를 켜 두었어도 여러 건을 한꺼번에 바꿀 때는 요금이 들지 않게 앱 엔진으로 쓴다
-          const mine = p.draft.myTitle; p.draft = localDraft(p, null, true).draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine;
+          const mine = p.draft.myTitle; p.draft = localDraft(p, true).draft; if (mine) p.draft.titles[0] = p.draft.myTitle = mine;
         }
         save(); render(); toast(list.length + '개 후기에 만족했다는 말을 넣었어요.', { label: '되돌리기', run: () => { list.forEach(undoDraft); render(); } });
       } }, '고른 상품에 넣기'))]);
@@ -471,6 +491,7 @@
     if (p.status === 'skip') return h('span.state.none', '건너뜀');
     if (!p.draft) return h('span.state.none', '초안 없음');
     if (p.approvedAt) return h('span.state', '복사함, 등록 확인 전');
+    if (unsure(p)) return h('span.state.warn', '상품 종류를 골라 주세요');
     return h('span.state', '초안 완성' + (E.hasExp(p.exp) ? ', 경험 반영' : '') + ', ' + n2(ko.len(p.draft.body)) + '자');
   }
   function queueItem(p) {
@@ -497,10 +518,16 @@
       h('button.link', { type: 'button', onclick: () => editProduct(p) }, '상품 정보 수정'),
       h('button.link', { type: 'button', onclick: () => sheet((close) => [h('h2', '이런 사진을 함께 올려 보세요'), photoList(p), h('div.acts', h('button.btn.full', { type: 'button', onclick: () => close() }, '닫기'))]) }, '사진 추천'));
     const skip = h('button.btn', { type: 'button', onclick: () => setStatus(p, 'skip', '건너뛴 상품으로 옮겼어요.') }, '건너뛰기');
-    if (!p.draft) return h('div.gap', feelBox(p), h('div.acts', h('button.btn.main.full', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '초안 만들기'), skip), more);
-    return h('div.cols.wide2', h('div.stack', p.shot && !p.seen && h('div.row.between', h('p.sub', p.odd ? '읽기 어려운 글자가 있었어요. 상품명과 옵션을 확인해 주세요.' : '캡처에서 읽은 상품이에요. 상품명이 맞는지 봐 주세요.'), h('button.link', { type: 'button', style: 'flex:none', onclick: () => editProduct(p) }, '고치기')), draftEditor(p), factBox(p)), h('div.gap', feelBox(p), requestBox(p), h('div.acts', approveBtn(p), h('div.two', h('button.btn', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), skip)), more));
+    if (!p.draft) return h('div.gap', kindBox(p), feelBox(p), h('div.acts', h('button.btn.main.full', { type: 'button', onclick: async () => { await writeDraft(p); refresh(p.id); } }, '초안 만들기'), skip), more);
+    const note = p.shot && !p.seen && h('div.row.between', h('p.sub', p.odd ? '읽기 어려운 글자가 있었어요. 상품명과 옵션을 확인해 주세요.' : '캡처에서 읽은 상품이에요. 상품명이 맞는지 봐 주세요.'), h('button.link', { type: 'button', style: 'flex:none', onclick: () => editProduct(p) }, '고치기'));
+    const done = h('button', { type: 'button', onclick: () => markDone(p) }, '등록 완료 표시'), again = h('button.btn', { type: 'button', onclick: () => approve(p) }, '다시 복사');
+    if (p.approvedAt) { done.className = 'btn main'; skip.className = 'link'; more.append(skip); } else { done.className = 'link'; more.append(done); }
+    const bar = h('div.actbar', p.approvedAt ? [again, done] : [skip, approveBtn(p)]);
+    if (WIDE.matches) return h('div.cols.wide2', h('div.stack', kindBox(p), note, draftEditor(p), factBox(p)), h('div.gap', feelBox(p), requestBox(p), bar, more));
+    // 휴대폰: 느낌을 고르고 → 글을 읽고 → 화면 아래에 늘 있는 버튼으로 승인한다
+    return h('div.stack', kindBox(p), note, draftEditor(p, feelBox(p)), factBox(p), requestBox(p), more, bar);
   }
-  const approveBtn = (p) => h('button.btn.main.full', { type: 'button', onclick: () => approve(p) }, '승인 & 복사 (쿠팡 등록 이동)');
+  const approveBtn = (p) => h('button.btn.main.full', { type: 'button', onclick: () => approve(p) }, '승인 & 복사 ', h('small', '(쿠팡 등록 이동)'));
   async function removeProduct(p) {
     if (!(await confirmSheet({ title: '이 상품을 삭제할까요?', text: p.name, yes: '삭제', danger: true }))) return;
     const i = S.products.indexOf(p); S.products.splice(i, 1); if (S.wiz === p.id) S.wiz = ''; save(); render();
@@ -513,7 +540,7 @@
     const t = (k, ph) => h('input', { type: 'text', value: o[k] || '', placeholder: ph || '' });
     const cat = h('select', { value: o.category || '' }, h('option', { value: '' }, '자동으로 고르기'), Object.entries(kb.CATS).map(([k, c]) => h('option', { value: k }, c.name)));
     const el = h('div.grid2',
-      fld('name', '상품명', h('textarea', { rows: 2, value: o.name || '' }), true), fld('brand', '브랜드', t('brand')), fld('type', '제품 종류', t('type', '예: 물티슈')),
+      fld('name', '상품명', h('textarea', { rows: 2, value: o.name || '' }), true), fld('brand', '브랜드', t('brand')), fld('type', '제품 종류', t('type', E.detectType(o) || '예: 물티슈')),
       fld('option', '선택 옵션', t('option')), fld('color', '색상·사이즈', t('color')), fld('volume', '용량·수량', t('volume')),
       fld('price', '구매 당시 가격(원)', h('input', { type: 'text', inputmode: 'numeric', value: o.price ? n2(o.price) : '', oninput: (e) => { const v = e.target.value.replace(/[^\d]/g, '').slice(0, 9); e.target.value = v ? n2(v) : ''; } })),
       fld('features', '주요 기능·특징(한 줄에 하나)', h('textarea', { rows: 3, value: (o.features || []).join('\n') }), true),
@@ -525,7 +552,7 @@
     const f = productForm(p);
     sheet((close) => [h('h2', '상품 정보 수정'), f.el, h('div.acts', h('button.btn.main.full', { type: 'button', onclick: () => {
       const v = f.read(); if (!v.name) { toast('상품명을 적어 주세요.'); return; }
-      const path = p.path; Object.assign(p, v, { path }); save();
+      const path = p.path; if ((v.category || '') !== (p.category || '')) delete p.kind; Object.assign(p, v, { path }); save();
       p.seen = true; delete p.odd; if (p.facts) { p.facts = p.facts.filter((x) => (x.kind === 'feature' ? p.features.includes(x.text) : p[x.kind] === x.text)); if (!p.facts.length) delete p.facts; } save();
       close(async () => { if (await freshen(p)) toast('저장하고 초안에도 반영했어요.'); else if (p.draft && p.status === 'wait') toast('저장했어요. 초안에는 다시 쓸 때 반영돼요.', { label: '다시 쓰기', run: async () => { await writeDraft(p); refresh(p.id); } }); else toast('저장했어요.'); render(); });
     } }, '저장'), h('button.btn.full.warn', { type: 'button', onclick: () => close(() => removeProduct(p)) }, '이 상품 삭제'))]);

@@ -1,11 +1,12 @@
-/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~6을 붙인다: node tools/check.js 4)
+/* 자동 검증: node tools/check.js (한 부분만 보려면 뒤에 1~7을 붙인다: node tools/check.js 4)
    1) 샘플 6건을 앱과 같은 방식으로 일괄 생성해 필수 규칙을 확인
    2) 분량 7종, 말투 3종, 재작성 8종, 품목 48종을 섞어 같은 규칙을 넓게 확인
    3) 말투 변환과 경험 문장  4) 말로 한 요청, 눌러 넣는 경험, 내 정보와 다시 주문한 기록
    5) 주문목록 캡처에서 읽은 글자를 상품으로 나누기
-   6) 북마크 코드가 줄인 뒤에도 문법에 맞고, 휴대폰용에는 상품 페이지를 이어 읽는 부분이 없는지 */
+   6) 북마크 코드가 줄인 뒤에도 문법에 맞고, 휴대폰용에는 상품 페이지를 이어 읽는 부분이 없는지
+   7) 상품명에서 종류를 알아보기, 모르는 상품은 묻기, 다른 후기와 겹치는 문장, 엉뚱한 글을 잡는 자체 점검 */
 const path = require('path');
-['korean', 'kb', 'engine', 'request', 'samples', 'import', 'extractor'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
+['korean', 'kb', 'kinds', 'engine', 'request', 'samples', 'import', 'extractor'].forEach((f) => require(path.join(__dirname, '..', 'js', f + '.js')));
 const { engine: E, request: Q, kb, ko, samples } = globalThis.RM;
 const only = process.argv[2] || '', part = (n) => !only || only === String(n);
 let bad = 0, total = 0;
@@ -196,6 +197,32 @@ if (part(6)) {
     want(who + ' 북마크를 풀면 같은 코드', decodeURIComponent(b.slice('javascript:'.length)) === s + 'void 0;'); want(who + ' 줄바꿈이 그대로 남지 않음', !/[\n\s]/.test(b));
     want(who + ' 상품 페이지 이어 읽기', /fetch\(/.test(s) === !phone && /상세정보 포함 추출/.test(s) === !phone); want(who + ' 설명은 뺌', !/^\s*\/[/*]/m.test(s));
   });
+}
+if (part(7)) {
+  console.log('7) 상품 종류와 겹치는 문장');
+  const want = (name, ok, got) => { total++; if (!ok) fail(name, '기대와 다름 ' + (got || '')); }, S = { length: 'detail', tone: 'friendly' };
+  const P = (name, x) => Object.assign({ id: name, name, option: '1개', price: '12900', orderDate: '2026-12-20', features: [] }, x), write = (p, x) => E.generate(Object.assign({ product: p, exp: { text: '' }, settings: S, mods: {}, seed: 0, profile: {} }, x));
+  const score = (p, body) => { const ev = E.evaluate({ product: p, exp: {}, settings: S, title: '팁', body }); return { ev, kind: ev.items.find((i) => i.id === 'kind') }; };
+  // 재료, 색, 무늬, 상표에 든 말을 상품으로 착각하지 않는지
+  `living 고양이 모래 두부 무향|living 딸기 수세미|living 바나나 걸이|fashion 수면바지 딸기|living 쿠션 커버 45x45|beauty 쿠션 파운데이션 21호|living 에어프라이어 종이호일|electronics 에어프라이어 5.5L|living 커피잔 세트 도자기|food 커피머신 캡슐 50개|electronics 캡슐 커피머신|food 비타민 음료|beauty 비타민C 세럼 30ml|supplement 비타민C 1000 200정|living 강아지 옷 겨울 패딩|fashion 에코백 고양이 무늬|living 상추 씨앗|living 과일 도시락통 3단|fashion 통굽 쿠션 슬리퍼|kids 어린이 자전거 헬멧|books 초등 한자 쓰기책|electronics 스마트 플러그 와이파이|kids 아기 이유식 소고기죽|beauty 네일 리무버 아세톤|living 실리콘 이유식 주걱|food 쌀과자 뻥튀기`.split('|').forEach((x) => {
+    const i = x.indexOf(' '), l = E.look({ name: x.slice(i + 1) }); want(x, l.cat === x.slice(0, i) && l.sure, l.cat + '/' + l.type);
+  });
+  '프라임 샤프란 이니스프리 브라운 체리쉬 당근마켓 배스킨 에코백스 망고슬래브'.split(' ').forEach((n) => { const l = E.look({ name: n }); want('상표만 있는 이름 ' + n, !l.sure, l.cat + '/' + l.type); });
+  // 모르는 상품에는 어디에나 맞는 말만 쓰고, 고르면 그에 맞게 쓴다
+  const odd = P('프라임 멀티 리무버 키트'), plain = write(odd).body, own = Object.keys(kb.CATS).flatMap((c) => kb.CATS[c].crit.flatMap((q) => q.tips.map((t) => t.replace(/^[A-Z]+:/, ''))));
+  want('모르는 상품', !E.look(odd).sure && !own.some((t) => plain.includes(t)));
+  want('모르는 상품은 고르라고 알림', /골라 주세요/.test(score(odd, plain).kind.note));
+  want('종류를 고르면 바뀜', E.look(P(odd.name, { category: 'food' })).sure && write(P(odd.name, { category: 'food' })).body !== plain);
+  // 자체 점검
+  const litter = P('고양이 모래 두부 무향'), wrong = score(litter, write(P(litter.name, { category: 'food' })).body);
+  want('엉뚱한 글은 50점까지', wrong.ev.score <= 50 && !wrong.kind.ok, wrong.ev.score); want('맞는 글은 지적하지 않음', score(litter, write(litter).body).kind.ok);
+  want('항목 14개', wrong.ev.items.length === 14, wrong.ev.items.length);
+  // 이어서 쓴 후기끼리 겹치는 문장, 한 문장짜리 소제목
+  const food = ['생수 2L', '제주 감귤 5kg', '구운 아몬드', '라면 5개입', '현미 10kg', '냉동 만두', '참기름', '커피 원두', '닭가슴살', '김치 3kg'].map((n) => P(n)), keys = [];
+  food.forEach((p) => { const g = write(p, { avoid: E.usedIn(food, p) }); p.status = 'wait'; p.draft = { body: g.body, keys: g.keys }; keys.push(new Set(E.sentKeys(g.body))); });
+  let top = 0; keys.forEach((a, i) => keys.forEach((b, j) => { if (i < j) top = Math.max(top, [...a].filter((x) => b.has(x)).length / Math.min(a.size, b.size)); }));
+  want('식품 10개를 이어서 써도 두 글이 40% 넘게 겹치지 않음', top <= 0.4, Math.round(top * 100) + '%');
+  globalThis.RM.kinds.list.forEach((q) => { const b = write(P(q.name, { category: q.cat, kind: q.id })).body; want('한 문장짜리 소제목 ' + q.name, !b.split('\n\n').some((x) => x.startsWith('✅') && ko.sentences(x.split('\n').slice(1).join(' ')).length < 2)); });
 }
 console.log(bad ? '\n결과: ' + total + '건 중 문제 ' + bad + '개' : '\n결과: ' + total + '건 모두 통과');
 process.exit(bad ? 1 : 0);

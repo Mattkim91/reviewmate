@@ -109,9 +109,9 @@
   };
 
   async function writeReview(cfg, { product: p, exp, settings, mode, points, rewrite, current, request, profile, omit }) {
-    const kb = RM.kb, E = RM.engine, cat = kb.CATS[E.classify(p)], trial = exp.mode === 'trial', oneLine = mode.id === 'one';
+    const kb = RM.kb, E = RM.engine, seen = E.look(p), cat = kb.CATS[seen.cat], kind = seen.sure && seen.kind !== RM.kinds.any && seen.kind, trial = exp.mode === 'trial', oneLine = mode.id === 'one';
     const facts = {
-      상품명: p.name, 브랜드: p.brand, 제품종류: E.detectType(p), 선택옵션: p.option, 색상사이즈: p.color, 용량수량: p.volume, 구매당시가격: trial ? '' : E.priceText(p),
+      상품명: p.name, 브랜드: p.brand, 제품종류: E.detectType(p) || (seen.sure ? '' : '상품명만으로 알기 어려움(짐작해서 쓰지 말 것)'), 선택옵션: p.option, 색상사이즈: p.color, 용량수량: p.volume, 구매당시가격: trial ? '' : E.priceText(p),
       상품설명에적힌특징: p.features, 원산지: p.origin, 사용법주의사항: p.usage, 주문일: trial ? '' : E.dateText(p.orderDate),
       주문기록: !trial && (p.orders || []).length > 1 ? '날짜가 다른 주문이 두 번 이상 있음(다시 주문한 제품)' : '',
     };
@@ -128,9 +128,10 @@
       '글 전체는 밝고 산뜻하게, 읽는 사람에게 도움이 되게 쓴다. 그대로 붙여 넣을 후기이므로 "확인이 필요해요", "미확인", "기록하지 않았어요", "먼저 비교해 보세요"처럼 빈 정보나 작성 과정을 알리는 말은 쓰지 않는다.',
       '가격은 제공된 경우에만 "구매 당시 가격"이라고 쓴다.',
       '첫 2~4문단 안에 구매 계기와 사용 상황을 쓴다(제공된 경우). 사용자가 적은 아쉬운 점은 빼지 말고 한두 문장으로 부드럽게 쓰고, 없으면 단점을 지어내지 말고 활용 팁으로 대신한다.',
+      '상품 종류에 맞는 이야기만 쓴다. 상품명에 든 재료, 색, 무늬, 향 이름을 상품으로 착각하지 않는다(예: 두부 모래는 고양이 화장실용품이다).',
       '재구매 의사를 밝히지 않았으면 언급하지 않는다. 같은 내용을 반복해 분량을 늘리지 않는다.',
       '다음 표현은 쓰지 않는다: ' + kb.BANNED.join(' / '),
-      '평가 기준: ' + cat.name + ' - ' + cat.crit.map((c) => c.name).join(', ') + '.',
+      '평가 기준: ' + cat.name + (kind ? '(' + kind.name + ')' : '') + ' - ' + (kind ? kind.crit.map((c) => c.name.replace(/(이에요|예요)$/, '')) : cat.crit.map((c) => c.name)).join(', ') + '.',
       '질병 치료나 예방, 효능을 단정하지 않는다.',
       trial ? '첫 문장은 "' + kb.TRIAL_OPEN + '" 그대로 쓰고, 마지막 문구 바로 앞 문단에 "' + kb.TRIAL_CLOSE + '" 그대로 쓴다.' : '체험단이나 무상 제공이라는 말을 쓰지 않는다.',
       '제목 3개는 각각 30자 이내이며 과장하지 않는다.', 'body의 마지막 줄은 정해진 마무리 문구 그대로 끝낸다.',
